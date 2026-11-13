@@ -147,26 +147,32 @@ export class PlacesService {
   async geocodeCity(city: string): Promise<GeoPoint | null> {
     this.assertApiKey();
     const url = `https://api.geoapify.com/v1/geocode/search?text=${encodeURIComponent(city)}&limit=1&apiKey=${this.apiKey}`;
-    const res = await fetch(url);
-    if (!res.ok) {
-      this.logger.warn(`geocode(${city}) -> HTTP ${res.status}`);
+    try {
+      const res = await fetch(url, { signal: AbortSignal.timeout(12000) });
+      if (!res.ok) {
+        this.logger.warn(`geocode(${city}) -> HTTP ${res.status}`);
+        return null;
+      }
+
+      const data = await res.json();
+      const feature = Array.isArray(data.features) ? data.features[0] : null;
+      const properties = feature?.properties ?? {};
+      const coordinates = Array.isArray(feature?.geometry?.coordinates) ? feature.geometry.coordinates : null;
+
+      if (!coordinates || typeof coordinates[0] !== 'number' || typeof coordinates[1] !== 'number') {
+        return null;
+      }
+
+      return {
+        lat: coordinates[1],
+        lon: coordinates[0],
+        country: properties.country ?? undefined,
+      };
+    } catch (err) {
+      const cause = (err as any)?.cause?.message ? ` (${(err as any).cause.message})` : '';
+      this.logger.warn(`geocode(${city}) failed: ${(err as Error).message}${cause}`);
       return null;
     }
-
-    const data = await res.json();
-    const feature = Array.isArray(data.features) ? data.features[0] : null;
-    const properties = feature?.properties ?? {};
-    const coordinates = Array.isArray(feature?.geometry?.coordinates) ? feature.geometry.coordinates : null;
-
-    if (!coordinates || typeof coordinates[0] !== 'number' || typeof coordinates[1] !== 'number') {
-      return null;
-    }
-
-    return {
-      lat: coordinates[1],
-      lon: coordinates[0],
-      country: properties.country ?? undefined,
-    };
   }
 
   private async searchByCategory(
@@ -184,45 +190,51 @@ export class PlacesService {
     });
     const url = `${BASE_URL}/places?${params.toString()}`;
 
-    const res = await fetch(url);
-    if (!res.ok) {
-      const errorBody = await res.text();
-      this.logger.warn(`places(${category}) -> HTTP ${res.status}: ${errorBody.slice(0, 300)}`);
+    try {
+      const res = await fetch(url, { signal: AbortSignal.timeout(15000) });
+      if (!res.ok) {
+        const errorBody = await res.text();
+        this.logger.warn(`places(${category}) -> HTTP ${res.status}: ${errorBody.slice(0, 300)}`);
+        return [];
+      }
+
+      const data = await res.json();
+      const features = Array.isArray(data.features) ? data.features : [];
+
+      return features.map((feature) => {
+        const properties = feature.properties ?? {};
+        const coordinates = Array.isArray(feature.geometry?.coordinates)
+          ? feature.geometry.coordinates
+          : [point.lon, point.lat];
+
+        const lon = typeof coordinates[0] === 'number' ? coordinates[0] : point.lon;
+        const lat = typeof coordinates[1] === 'number' ? coordinates[1] : point.lat;
+
+        const openStatus = this.extractOpenStatus(properties);
+
+        return {
+          id: properties.place_id ?? `${properties.name ?? 'geoapify'}-${lon}-${lat}`,
+          name: properties.name ?? 'Unnamed place',
+          point: { lat, lon },
+          rate: properties.rating,
+          preview: properties.datasource?.raw?.image
+            ? { source: properties.datasource.raw.image }
+            : undefined,
+          description: properties.datasource?.raw?.description ?? properties.formatted ?? null,
+          address: properties.formatted ? { formatted: properties.formatted } : undefined,
+          categories: Array.isArray(properties.categories) ? properties.categories : [],
+          priceLevel: properties.price_level ?? properties.datasource?.raw?.price_level,
+          openingHours: this.extractOpeningHours(properties),
+          openNow: openStatus.openNow,
+          status: openStatus.status,
+          permanentlyClosed: openStatus.permanentlyClosed,
+        };
+      });
+    } catch (err) {
+      const cause = (err as any)?.cause?.message ? ` (${(err as any).cause.message})` : '';
+      this.logger.warn(`places(${category}) failed: ${(err as Error).message}${cause}`);
       return [];
     }
-
-    const data = await res.json();
-    const features = Array.isArray(data.features) ? data.features : [];
-
-    return features.map((feature) => {
-      const properties = feature.properties ?? {};
-      const coordinates = Array.isArray(feature.geometry?.coordinates)
-        ? feature.geometry.coordinates
-        : [point.lon, point.lat];
-
-      const lon = typeof coordinates[0] === 'number' ? coordinates[0] : point.lon;
-      const lat = typeof coordinates[1] === 'number' ? coordinates[1] : point.lat;
-
-      const openStatus = this.extractOpenStatus(properties);
-
-      return {
-        id: properties.place_id ?? `${properties.name ?? 'geoapify'}-${lon}-${lat}`,
-        name: properties.name ?? 'Unnamed place',
-        point: { lat, lon },
-        rate: properties.rating,
-        preview: properties.datasource?.raw?.image
-          ? { source: properties.datasource.raw.image }
-          : undefined,
-        description: properties.datasource?.raw?.description ?? properties.formatted ?? null,
-        address: properties.formatted ? { formatted: properties.formatted } : undefined,
-        categories: Array.isArray(properties.categories) ? properties.categories : [],
-        priceLevel: properties.price_level ?? properties.datasource?.raw?.price_level,
-        openingHours: this.extractOpeningHours(properties),
-        openNow: openStatus.openNow,
-        status: openStatus.status,
-        permanentlyClosed: openStatus.permanentlyClosed,
-      };
-    });
   }
 
   /**
@@ -298,6 +310,22 @@ export class PlacesService {
     const retailCenterHint = categories.some((value) =>
       value.includes('mall') || value.includes('shopping') || value.includes('supermarket') || value.includes('market') || value.includes('retail')
     ) || /(mall|shopping center|trade center|hypermarket|supermarket|marketplace|матрица|пятерочка)/i.test(searchableText);
+    const utilityNonTouristicHint =
+      categories.some((value) =>
+        value.includes('fuel') ||
+        value.includes('gas_station') ||
+        value.includes('vehicle') ||
+        value.includes('car_repair') ||
+        value.includes('car_wash') ||
+        value.includes('bank') ||
+        value.includes('atm') ||
+        value.includes('financial') ||
+        value.includes('education.school') ||
+        value.includes('education.kindergarten') ||
+        value.includes('service.vehicle') ||
+        value.includes('service.financial')
+      ) ||
+      /(лукойл|газпром|роснефть|татнефть|башнефть|азс|заправка|автосервис|шиномонтаж|автомойка|автозапчасти|авторемонт|\bсто\b|сбер|сбербанк|втб|банкомат|т-банк|тинькофф|альфа-банк|совкомбанк|райффайзен|\bбанк\b|школа|гимназия|лицей|детский сад|детсад|ясли)/i.test(searchableText);
     const nightlifeHint = /(bar|pub|club|nightclub|lounge|disco|караоке|бар|клуб|ночн|дискотек|телега)/i.test(searchableText)
       || KNOWN_NIGHTLIFE_NAMES.some((knownName) => name.includes(knownName));
     const nightlifeCategory = categories.some((value) =>
@@ -306,7 +334,7 @@ export class PlacesService {
 
     if (candidateClosed) return false;
     if (unnamed || (requested === 'NATURE' && pathObject)) return false;
-    if (requested === 'ARCHITECTURE' && retailCenterHint) return false;
+    if (requested === 'ARCHITECTURE' && (retailCenterHint || utilityNonTouristicHint)) return false;
     if (requested === 'FOOD') return !nightlifeHint && !nightlifeCategory;
     if (requested === 'NIGHTLIFE') return nightlifeHint || nightlifeCategory;
     return true;

@@ -8,7 +8,7 @@ import { Category } from '@prisma/client';
  */
 export const CATEGORY_TO_KINDS: Record<Category, string> = {
   HISTORY: 'tourism.sights,heritage',
-  ARCHITECTURE: 'building,man_made',
+  ARCHITECTURE: 'building.historic,heritage,building.place_of_worship,tourism.sights',
   CULTURE: 'entertainment.museum,entertainment.culture,education',
   FOOD: 'catering.restaurant,catering.cafe,catering.fast_food',
   NATURE: 'natural,leisure.park,beach',
