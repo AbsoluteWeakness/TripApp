@@ -13,6 +13,10 @@ import {
   UtensilsCrossed,
   TreePine,
   ShoppingBag,
+  Ticket,
+  Moon,
+  Sparkles,
+  X,
   ChevronLeft,
   RefreshCw,
   ExternalLink,
@@ -52,6 +56,8 @@ const CATEGORY_META = {
   food: { label: "Еда", Icon: UtensilsCrossed },
   nature: { label: "Природа", Icon: TreePine },
   shopping: { label: "Шопинг", Icon: ShoppingBag },
+  entertainment: { label: "Развлечения", Icon: Ticket },
+  nightlife: { label: "Ночная жизнь", Icon: Moon },
 };
 
 const TRIP = {
@@ -105,7 +111,10 @@ function computeSchedule(activities, dayStart = "09:00") {
   const [h, m] = dayStart.split(":").map(Number);
   let cursor = h * 60 + m;
   return activities.map((a) => {
-    const start = cursor;
+    let start = cursor;
+    if (a.category?.toLowerCase() === "nightlife") {
+      start = Math.max(cursor, 20 * 60);
+    }
     const end = start + a.duration;
     cursor = end + a.travelNext;
     return { ...a, start, end };
@@ -191,8 +200,6 @@ function RouteMap({ activities, selectedActivity, onSelect }) {
         border: `1px solid ${COLORS.paperEdge}`,
         borderRadius: 4,
         padding: "18px 16px",
-        position: "sticky",
-        top: 16,
       }}
     >
       <div
@@ -263,8 +270,18 @@ export default function ItineraryPage({ onBack, trip } = {}) {
   const [assistantMessage, setAssistantMessage] = useState("");
   const [assistantReply, setAssistantReply] = useState("");
   const [assistantPending, setAssistantPending] = useState(false);
+  const [isAssistantOpen, setIsAssistantOpen] = useState(false);
   const dragIndex = useRef(null);
   const reorderTimeout = useRef(null);
+
+  useEffect(() => {
+    if (!isAssistantOpen) return;
+    const handleKeyDown = (e) => {
+      if (e.key === "Escape") setIsAssistantOpen(false);
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [isAssistantOpen]);
 
   useEffect(() => {
     setDays(trip?.days?.length ? trip.days : INITIAL_DAYS);
@@ -567,15 +584,25 @@ export default function ItineraryPage({ onBack, trip } = {}) {
           })}
         </div>
         {trip?.id && currentDay && (
-          <button
-            type="button"
-            onClick={handleRegenerateDay}
-            disabled={dayRegenerating}
-            style={{ display: "inline-flex", alignItems: "center", gap: 7, marginBottom: 22, border: `1px solid ${COLORS.line}`, borderRadius: 3, background: "transparent", color: COLORS.inkSoft, padding: "8px 11px", fontSize: 12.5, cursor: dayRegenerating ? "default" : "pointer", opacity: dayRegenerating ? 0.6 : 1 }}
-          >
-            <RefreshCw size={13} />
-            {dayRegenerating ? "Пересобираем день…" : "Пересобрать этот день"}
-          </button>
+          <div style={{ display: "flex", gap: 10, flexWrap: "wrap", marginBottom: 22 }}>
+            <button
+              type="button"
+              onClick={handleRegenerateDay}
+              disabled={dayRegenerating}
+              style={{ display: "inline-flex", alignItems: "center", gap: 7, border: `1px solid ${COLORS.line}`, borderRadius: 3, background: "transparent", color: COLORS.inkSoft, padding: "8px 11px", fontSize: 12.5, cursor: dayRegenerating ? "default" : "pointer", opacity: dayRegenerating ? 0.6 : 1 }}
+            >
+              <RefreshCw size={13} />
+              {dayRegenerating ? "Пересобираем день…" : "Пересобрать этот день"}
+            </button>
+            <button
+              type="button"
+              onClick={() => setIsAssistantOpen(true)}
+              style={{ display: "inline-flex", alignItems: "center", gap: 7, border: `1px solid ${COLORS.petrol}`, borderRadius: 3, background: "transparent", color: COLORS.petrol, padding: "8px 11px", fontSize: 12.5, cursor: "pointer" }}
+            >
+              <Sparkles size={13} />
+              Помощник по маршруту
+            </button>
+          </div>
         )}
 
         {/* content grid */}
@@ -604,7 +631,7 @@ export default function ItineraryPage({ onBack, trip } = {}) {
 
             <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
               {schedule.map((a, i) => {
-                const meta = CATEGORY_META[a.category];
+                const meta = CATEGORY_META[a.category?.toLowerCase()] || CATEGORY_META[a.category];
                 const Icon = meta?.Icon || Landmark;
                 return (
                   <React.Fragment key={a.id}>
@@ -660,35 +687,6 @@ export default function ItineraryPage({ onBack, trip } = {}) {
                           </span>
                         </div>
                       </div>
-
-                      {trip?.id && (
-                        <form
-                          onSubmit={handleAssistantSubmit}
-                          style={{ marginTop: 28, background: COLORS.paperDark, border: `1px solid ${COLORS.paperEdge}`, borderRadius: 4, padding: 16 }}
-                        >
-                          <label htmlFor="route-assistant" className="fr-mono" style={{ display: "block", marginBottom: 9, fontSize: 11, color: COLORS.inkSoft }}>
-                            ПОМОЩНИК ПО МАРШРУТУ · {currentDay?.label || `День ${activeDay + 1}`}
-                          </label>
-                          <div style={{ display: "flex", gap: 9 }}>
-                            <input
-                              id="route-assistant"
-                              value={assistantMessage}
-                              onChange={(event) => setAssistantMessage(event.target.value)}
-                              placeholder="Например: добавь больше прогулок или сократи расходы"
-                              maxLength={500}
-                              style={{ flex: 1, minWidth: 0, border: `1px solid ${COLORS.line}`, borderRadius: 3, background: COLORS.paper, padding: "10px 12px", color: COLORS.ink, fontSize: 13 }}
-                            />
-                            <button
-                              type="submit"
-                              disabled={assistantPending || !assistantMessage.trim()}
-                              style={{ border: "none", borderRadius: 3, background: COLORS.petrol, color: COLORS.paper, padding: "0 14px", fontSize: 12.5, cursor: assistantPending ? "default" : "pointer", opacity: assistantPending || !assistantMessage.trim() ? 0.6 : 1 }}
-                            >
-                              {assistantPending ? "Думаю…" : "Спросить"}
-                            </button>
-                          </div>
-                          {assistantReply && <p role="status" style={{ marginTop: 10, color: COLORS.inkSoft, fontSize: 12.5 }}>{assistantReply}</p>}
-                        </form>
-                      )}
                     </div>
 
                     {i < schedule.length - 1 && a.travelNext > 0 && (
@@ -729,100 +727,111 @@ export default function ItineraryPage({ onBack, trip } = {}) {
           </div>
 
           <div className="md:col-span-2">
-            <RouteMap
-              activities={currentDay.activities}
-              selectedActivity={selectedActivity}
-              onSelect={setSelectedActivityId}
-            />
+            <div
+              style={{
+                position: "sticky",
+                top: 16,
+                maxHeight: "calc(100vh - 32px)",
+                overflowY: "auto",
+                display: "flex",
+                flexDirection: "column",
+                gap: 16,
+              }}
+            >
+              <RouteMap
+                activities={currentDay.activities}
+                selectedActivity={selectedActivity}
+                onSelect={setSelectedActivityId}
+              />
 
-            {selectedActivity && (
-              <div
-                style={{
-                  marginTop: 16,
-                  background: COLORS.paperDark,
-                  border: `1px solid ${COLORS.paperEdge}`,
-                  borderRadius: 4,
-                  padding: "14px 16px",
-                }}
-              >
-                <div className="fr-mono" style={{ fontSize: 11, color: COLORS.inkSoft, letterSpacing: "0.05em", marginBottom: 8 }}>
-                  ВЫБРАНО МЕСТО
-                </div>
-                <div style={{ fontSize: 16, marginBottom: 6 }}>{selectedActivity.name}</div>
-                <div style={{ display: "flex", gap: 8, flexWrap: "wrap", fontSize: 12, color: COLORS.inkSoft }}>
-                  <span>{CATEGORY_META[selectedActivity.category]?.label || selectedActivity.category}</span>
-                  <span>·</span>
-                  <span>{selectedActivity.duration} мин</span>
-                  <span>·</span>
-                  <span>{selectedActivity.cost > 0 ? `${selectedActivity.cost.toLocaleString("ru-RU")} ₽` : "бесплатно"}</span>
-                </div>
-                {selectedActivity.address && (
-                  <div style={{ marginTop: 10, fontSize: 12, color: COLORS.inkSoft }}>{selectedActivity.address}</div>
-                )}
-                {yandexPlaceUrl(selectedActivity) && (
-                  <a
-                    href={yandexPlaceUrl(selectedActivity)}
-                    target="_blank"
-                    rel="noreferrer"
-                    style={{ display: "inline-flex", alignItems: "center", gap: 6, marginTop: 12, color: COLORS.petrol, fontSize: 12.5 }}
-                  >
-                    Открыть место на карте <ExternalLink size={13} />
-                  </a>
-                )}
-                {trip?.id && (
-                  <div style={{ marginTop: 14 }}>
-                    <div style={{ display: "flex", gap: 14, flexWrap: "wrap" }}>
-                      <button
-                        type="button"
-                        onClick={handleFindAlternatives}
-                        disabled={alternativesLoading || actionPending}
-                        style={{ display: "inline-flex", alignItems: "center", gap: 6, border: "none", background: "none", color: COLORS.petrol, fontSize: 12.5, cursor: alternativesLoading || actionPending ? "default" : "pointer", padding: 0, opacity: alternativesLoading ? 0.6 : 1 }}
-                      >
-                        <RefreshCw size={13} />
-                        {alternativesLoading ? "Ищем варианты…" : "Заменить место"}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={handleRemoveActivity}
-                        disabled={actionPending || alternativesLoading}
-                        style={{ display: "inline-flex", alignItems: "center", gap: 6, border: "none", background: "none", color: COLORS.warn, fontSize: 12.5, cursor: actionPending || alternativesLoading ? "default" : "pointer", padding: 0, opacity: actionPending ? 0.6 : 1 }}
-                      >
-                        <Trash2 size={13} />
-                        {actionPending ? "Сохраняем…" : "Убрать из маршрута"}
-                      </button>
-                    </div>
-                    {alternatives.length > 0 && (
-                      <div style={{ marginTop: 12, display: "flex", flexDirection: "column", gap: 6 }}>
-                        <div className="fr-mono" style={{ fontSize: 10.5, color: COLORS.inkSoft }}>АЛЬТЕРНАТИВЫ</div>
-                        {alternatives.map((place) => (
-                          <button
-                            key={place.id}
-                            type="button"
-                            onClick={() => handleReplaceActivity(place.id)}
-                            disabled={actionPending}
-                            style={{ display: "flex", justifyContent: "space-between", gap: 10, textAlign: "left", border: `1px solid ${COLORS.line}`, borderRadius: 3, background: COLORS.paper, color: COLORS.ink, padding: "8px 10px", cursor: actionPending ? "default" : "pointer" }}
-                          >
-                            <span style={{ fontSize: 12.5 }}>{place.name}</span>
-                            <span className="fr-mono" style={{ fontSize: 10.5, color: COLORS.inkSoft }}>{place.rating ? `${place.rating}/5` : ""}</span>
-                          </button>
-                        ))}
-                      </div>
-                    )}
+              {selectedActivity && (
+                <div
+                  style={{
+                    background: COLORS.paperDark,
+                    border: `1px solid ${COLORS.paperEdge}`,
+                    borderRadius: 4,
+                    padding: "14px 16px",
+                  }}
+                >
+                  <div className="fr-mono" style={{ fontSize: 11, color: COLORS.inkSoft, letterSpacing: "0.05em", marginBottom: 8 }}>
+                    ВЫБРАНО МЕСТО
                   </div>
-                )}
-              </div>
-            )}
+                  <div style={{ fontSize: 16, marginBottom: 6 }}>{selectedActivity.name}</div>
+                  <div style={{ display: "flex", gap: 8, flexWrap: "wrap", fontSize: 12, color: COLORS.inkSoft }}>
+                    <span>{CATEGORY_META[selectedActivity.category?.toLowerCase()]?.label || CATEGORY_META[selectedActivity.category]?.label || selectedActivity.category}</span>
+                    <span>·</span>
+                    <span>{selectedActivity.duration} мин</span>
+                    <span>·</span>
+                    <span>{selectedActivity.cost > 0 ? `${selectedActivity.cost.toLocaleString("ru-RU")} ₽` : "бесплатно"}</span>
+                  </div>
+                  {selectedActivity.address && (
+                    <div style={{ marginTop: 10, fontSize: 12, color: COLORS.inkSoft }}>{selectedActivity.address}</div>
+                  )}
+                  {yandexPlaceUrl(selectedActivity) && (
+                    <a
+                      href={yandexPlaceUrl(selectedActivity)}
+                      target="_blank"
+                      rel="noreferrer"
+                      style={{ display: "inline-flex", alignItems: "center", gap: 6, marginTop: 12, color: COLORS.petrol, fontSize: 12.5 }}
+                    >
+                      Открыть место на карте <ExternalLink size={13} />
+                    </a>
+                  )}
+                  {trip?.id && (
+                    <div style={{ marginTop: 14 }}>
+                      <div style={{ display: "flex", gap: 14, flexWrap: "wrap" }}>
+                        <button
+                          type="button"
+                          onClick={handleFindAlternatives}
+                          disabled={alternativesLoading || actionPending}
+                          style={{ display: "inline-flex", alignItems: "center", gap: 6, border: "none", background: "none", color: COLORS.petrol, fontSize: 12.5, cursor: alternativesLoading || actionPending ? "default" : "pointer", padding: 0, opacity: alternativesLoading ? 0.6 : 1 }}
+                        >
+                          <RefreshCw size={13} />
+                          {alternativesLoading ? "Ищем варианты…" : "Заменить место"}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={handleRemoveActivity}
+                          disabled={actionPending || alternativesLoading}
+                          style={{ display: "inline-flex", alignItems: "center", gap: 6, border: "none", background: "none", color: COLORS.warn, fontSize: 12.5, cursor: actionPending || alternativesLoading ? "default" : "pointer", padding: 0, opacity: actionPending ? 0.6 : 1 }}
+                        >
+                          <Trash2 size={13} />
+                          {actionPending ? "Сохраняем…" : "Убрать из маршрута"}
+                        </button>
+                      </div>
+                      {alternatives.length > 0 && (
+                        <div style={{ marginTop: 12, display: "flex", flexDirection: "column", gap: 6 }}>
+                          <div className="fr-mono" style={{ fontSize: 10.5, color: COLORS.inkSoft }}>АЛЬТЕРНАТИВЫ</div>
+                          {alternatives.map((place) => (
+                            <button
+                              key={place.id}
+                              type="button"
+                              onClick={() => handleReplaceActivity(place.id)}
+                              disabled={actionPending}
+                              style={{ display: "flex", justifyContent: "space-between", gap: 10, textAlign: "left", border: `1px solid ${COLORS.line}`, borderRadius: 3, background: COLORS.paper, color: COLORS.ink, padding: "8px 10px", cursor: actionPending ? "default" : "pointer" }}
+                            >
+                              <span style={{ fontSize: 12.5 }}>{place.name}</span>
+                              <span className="fr-mono" style={{ fontSize: 10.5, color: COLORS.inkSoft }}>{place.rating ? `${place.rating}/5` : ""}</span>
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
 
-            {yandexRouteUrl(allActivities) && (
-              <a
-                href={yandexRouteUrl(allActivities)}
-                target="_blank"
-                rel="noreferrer"
-                style={{ display: "inline-flex", alignItems: "center", gap: 7, marginTop: 12, color: COLORS.petrol, fontSize: 13 }}
-              >
-                Построить весь маршрут в Яндекс Картах <ExternalLink size={14} />
-              </a>
-            )}
+              {yandexRouteUrl(allActivities) && (
+                <a
+                  href={yandexRouteUrl(allActivities)}
+                  target="_blank"
+                  rel="noreferrer"
+                  style={{ display: "inline-flex", alignItems: "center", gap: 7, color: COLORS.petrol, fontSize: 13 }}
+                >
+                  Построить весь маршрут в Яндекс Картах <ExternalLink size={14} />
+                </a>
+              )}
+            </div>
           </div>
         </div>
             {overBudget && trip?.id && (
@@ -841,6 +850,78 @@ export default function ItineraryPage({ onBack, trip } = {}) {
             {budgetMessage && (
               <div style={{ marginTop: 8, fontSize: 11.5, color: COLORS.inkSoft }}>{budgetMessage}</div>
             )}
+
+        {isAssistantOpen && (
+          <div
+            data-testid="assistant-modal-backdrop"
+            onClick={() => setIsAssistantOpen(false)}
+            style={{
+              position: "fixed",
+              inset: 0,
+              background: "rgba(31, 42, 40, 0.45)",
+              display: "grid",
+              placeItems: "center",
+              zIndex: 1000,
+              padding: 16,
+            }}
+          >
+            <div
+              onClick={(e) => e.stopPropagation()}
+              style={{
+                background: COLORS.paperDark,
+                border: `1px solid ${COLORS.paperEdge}`,
+                borderRadius: 6,
+                padding: "22px 24px",
+                width: "100%",
+                maxWidth: 520,
+                boxShadow: "0 10px 25px rgba(0,0,0,0.15)",
+                position: "relative",
+              }}
+            >
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 14 }}>
+                <span className="fr-mono" style={{ fontSize: 12, color: COLORS.inkSoft, letterSpacing: "0.05em" }}>
+                  ПОМОЩНИК ПО МАРШРУТУ · {currentDay?.label || `День ${activeDay + 1}`}
+                </span>
+                <button
+                  type="button"
+                  aria-label="Закрыть"
+                  onClick={() => setIsAssistantOpen(false)}
+                  style={{ border: "none", background: "none", cursor: "pointer", color: COLORS.inkSoft, padding: 4, display: "flex" }}
+                >
+                  <X size={18} />
+                </button>
+              </div>
+              <form onSubmit={handleAssistantSubmit}>
+                <label htmlFor="route-assistant" style={{ display: "none" }}>
+                  ПОМОЩНИК ПО МАРШРУТУ · {currentDay?.label || `День ${activeDay + 1}`}
+                </label>
+                <div style={{ display: "flex", gap: 9 }}>
+                  <input
+                    id="route-assistant"
+                    value={assistantMessage}
+                    onChange={(event) => setAssistantMessage(event.target.value)}
+                    placeholder="Например: добавь больше прогулок или сократи расходы"
+                    maxLength={500}
+                    style={{ flex: 1, minWidth: 0, border: `1px solid ${COLORS.line}`, borderRadius: 3, background: COLORS.paper, padding: "10px 12px", color: COLORS.ink, fontSize: 13 }}
+                    autoFocus
+                  />
+                  <button
+                    type="submit"
+                    disabled={assistantPending || !assistantMessage.trim()}
+                    style={{ border: "none", borderRadius: 3, background: COLORS.petrol, color: COLORS.paper, padding: "0 16px", fontSize: 12.5, cursor: assistantPending || !assistantMessage.trim() ? "default" : "pointer", opacity: assistantPending || !assistantMessage.trim() ? 0.6 : 1 }}
+                  >
+                    {assistantPending ? "Думаю…" : "Спросить"}
+                  </button>
+                </div>
+                {assistantReply && (
+                  <p role="status" style={{ marginTop: 12, color: COLORS.inkSoft, fontSize: 13, lineHeight: 1.4 }}>
+                    {assistantReply}
+                  </p>
+                )}
+              </form>
+            </div>
+          </div>
+        )}
       </div>
     </div>
   );

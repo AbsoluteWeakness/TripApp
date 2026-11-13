@@ -118,11 +118,56 @@ describe("ItineraryPage", () => {
     sendAssistantRequestMock.mockResolvedValueOnce({ reply: "Оставил только реальные места.", applied: false });
     render(<ItineraryPage trip={tripFixture()} onBack={vi.fn()} />);
 
+    await user.click(screen.getByRole("button", { name: "Помощник по маршруту" }));
     await user.type(screen.getByPlaceholderText("Например: добавь больше прогулок или сократи расходы"), "Сократи расходы");
     await user.click(screen.getByRole("button", { name: "Спросить" }));
 
     expect(sendAssistantRequestMock).toHaveBeenCalledWith("trip-1", "Сократи расходы", "day-1");
     expect(await screen.findByRole("status")).toHaveTextContent("Оставил только реальные места.");
+  });
+
+  it("opens and closes the assistant modal via close button and backdrop click", async () => {
+    const user = userEvent.setup();
+    render(<ItineraryPage trip={tripFixture()} onBack={vi.fn()} />);
+
+    expect(screen.queryByTestId("assistant-modal-backdrop")).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Помощник по маршруту" }));
+    expect(screen.getByTestId("assistant-modal-backdrop")).toBeInTheDocument();
+
+    // Close via close button
+    await user.click(screen.getByRole("button", { name: "Закрыть" }));
+    expect(screen.queryByTestId("assistant-modal-backdrop")).not.toBeInTheDocument();
+
+    // Open again and close via backdrop click
+    await user.click(screen.getByRole("button", { name: "Помощник по маршруту" }));
+    expect(screen.getByTestId("assistant-modal-backdrop")).toBeInTheDocument();
+
+    await user.click(screen.getByTestId("assistant-modal-backdrop"));
+    expect(screen.queryByTestId("assistant-modal-backdrop")).not.toBeInTheDocument();
+  });
+
+  it("correctly localizes entertainment and nightlife categories", () => {
+    const tripWithNightlife = {
+      ...tripFixture(),
+      days: [
+        {
+          id: "day-1",
+          label: "День 1",
+          date: "22 октября",
+          activities: [
+            activity("a1", "Клуб", "nightlife", 1200),
+            activity("a2", "Парк аттракционов", "entertainment", 800),
+          ],
+        },
+      ],
+    };
+    render(<ItineraryPage trip={tripWithNightlife} onBack={vi.fn()} />);
+
+    expect(screen.getAllByText("Ночная жизнь").length).toBeGreaterThan(0);
+    expect(screen.getAllByText("Развлечения").length).toBeGreaterThan(0);
+    expect(screen.queryByText("nightlife")).not.toBeInTheDocument();
+    expect(screen.queryByText("entertainment")).not.toBeInTheDocument();
   });
 
   it("optimizes an over-budget itinerary and shows the service result", async () => {
