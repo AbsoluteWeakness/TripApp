@@ -81,6 +81,27 @@ describe('distributeItemsAcrossDays (unit)', () => {
     expect(distributeItemsAcrossDays([], 4, [false, true])).toEqual([[], []]);
   });
 
+  it('при allowRepeats = true дни не остаются пустыми, если пул меньше необходимого, и нет дублей внутри дня', () => {
+    const pool = [
+      item('p1', 'HISTORY'),
+      item('p2', 'FOOD'),
+      item('p3', 'CULTURE'),
+      item('p4', 'NATURE'),
+      item('p5', 'ENTERTAINMENT'),
+    ];
+    // 10 дней по 3 места в день = 30 мест, в пуле всего 5
+    const weather = Array(10).fill(false);
+    const days = distributeItemsAcrossDays(pool, 3, weather, true);
+
+    expect(days).toHaveLength(10);
+    days.forEach((day, index) => {
+      expect(day).toHaveLength(3);
+      const dayIds = day.map((d) => d.place.id);
+      // Нет дублей внутри одного дня
+      expect(new Set(dayIds).size).toBe(day.length);
+    });
+  });
+
   it('свойство: на любых данных нет дублей, день не длиннее perDay, мест не больше, чем в пуле', () => {
     const categories: Category[] = ['HISTORY', 'ARCHITECTURE', 'CULTURE', 'FOOD', 'NATURE', 'ENTERTAINMENT', 'SHOPPING', 'NIGHTLIFE'];
     let seed = 7;

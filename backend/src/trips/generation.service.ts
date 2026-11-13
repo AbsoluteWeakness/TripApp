@@ -218,7 +218,7 @@ export class GenerationService {
       date.setDate(date.getDate() + index);
       return forecast.get(date.toISOString().slice(0, 10))?.isPoorWeather ?? false;
       });
-      const selectionByDay = distributeItemsAcrossDays(uniquePool, perDay, poorWeatherByDay);
+      const selectionByDay = distributeItemsAcrossDays(uniquePool, perDay, poorWeatherByDay, true);
 
       for (let dayNumber = 1; dayNumber <= tripDays; dayNumber++) {
         const date = new Date(trip.startDate);
@@ -226,14 +226,27 @@ export class GenerationService {
 
         const day = await this.prisma.tripDay.create({ data: { tripId, dayNumber, date } });
 
-        const dayItems = this.orderByWalkingDistance(
-          selectionByDay[dayNumber - 1],
+        const currentDaySelection = selectionByDay[dayNumber - 1] ?? [];
+        const daytimeItems = currentDaySelection.filter((item) => item.category !== 'NIGHTLIFE');
+        const nightlifeItems = currentDaySelection.filter((item) => item.category === 'NIGHTLIFE');
+
+        const orderedDaytime = this.orderByWalkingDistance(
+          daytimeItems,
           { latitude: point.lat, longitude: point.lon },
         );
+        const lastDaytimePoint = orderedDaytime.length > 0
+          ? orderedDaytime[orderedDaytime.length - 1].place
+          : { latitude: point.lat, longitude: point.lon };
+        const orderedNightlife = this.orderByWalkingDistance(nightlifeItems, lastDaytimePoint);
+
+        const dayItems = [...orderedDaytime, ...orderedNightlife];
 
         let minutesCursor = DAY_START_MINUTES;
         for (let idx = 0; idx < dayItems.length; idx++) {
           const { category, place } = dayItems[idx];
+          if (category === 'NIGHTLIFE') {
+            minutesCursor = Math.max(minutesCursor, 20 * 60);
+          }
           const duration = CATEGORY_DURATION_MINUTES[category] ?? 60;
           const travel = idx < dayItems.length - 1
             ? this.walkingMinutes(dayItems[idx].place, dayItems[idx + 1].place)
@@ -286,7 +299,8 @@ export class GenerationService {
         data: { status: 'READY', currentStep: null, estimatedSpend },
       });
     } catch (err) {
-      this.logger.error(`Генерация путешествия ${tripId} упала: ${(err as Error).message}`);
+      const cause = (err as any)?.cause?.message ? ` (причина: ${(err as any).cause.message})` : '';
+      this.logger.error(`Генерация путешествия ${tripId} упала: ${(err as Error).message}${cause}`);
       // updateMany не бросает, если путешествие уже удалили во время генерации
       await this.prisma.trip.updateMany({
         where: { id: tripId },
@@ -329,16 +343,28 @@ export class GenerationService {
     const uniqueCandidates = balancedCandidates.filter(
       (item, index, items) => items.findIndex((candidate) => candidate.place.id === item.place.id) === index,
     );
-    const dayItems = this.orderByWalkingDistance(
-      uniqueCandidates,
+    const daytimeCandidates = uniqueCandidates.filter((item) => item.category !== 'NIGHTLIFE');
+    const nightlifeCandidates = uniqueCandidates.filter((item) => item.category === 'NIGHTLIFE');
+
+    const orderedDaytime = this.orderByWalkingDistance(
+      daytimeCandidates,
       { latitude: point.lat, longitude: point.lon },
     );
+    const lastDaytimePoint = orderedDaytime.length > 0
+      ? orderedDaytime[orderedDaytime.length - 1].place
+      : { latitude: point.lat, longitude: point.lon };
+    const orderedNightlife = this.orderByWalkingDistance(nightlifeCandidates, lastDaytimePoint);
+
+    const dayItems = [...orderedDaytime, ...orderedNightlife];
 
     await this.prisma.activity.deleteMany({ where: { tripDayId: day.id } });
 
     let minutesCursor = DAY_START_MINUTES;
     for (let index = 0; index < dayItems.length; index++) {
       const { category, place } = dayItems[index];
+      if (category === 'NIGHTLIFE') {
+        minutesCursor = Math.max(minutesCursor, 20 * 60);
+      }
       const duration = CATEGORY_DURATION_MINUTES[category] ?? 60;
       const travel = index < dayItems.length - 1
         ? this.walkingMinutes(dayItems[index].place, dayItems[index + 1].place)
