@@ -440,6 +440,7 @@ export class PlacesService {
   ): Promise<{ category: Category; places: Place[] }[]> {
     const result: { category: Category; places: Place[] }[] = [];
     const usedExternalIds = new Set<string>();
+    const usedNormalizedNames = new Set<string>();
     const usedNamesAndCoordinates = new Set<string>();
 
     for (const category of categories) {
@@ -461,9 +462,17 @@ export class PlacesService {
       const sorted = ranked
         .filter((candidate) => {
           const candidateName = this.asSafeText(candidate.name, 'unnamed place');
-          const coordinateKey = `${candidateName.toLowerCase()}|${Number(candidate.point?.lat ?? point.lat).toFixed(5)}|${Number(candidate.point?.lon ?? point.lon).toFixed(5)}`;
-          if (usedExternalIds.has(candidate.id) || usedNamesAndCoordinates.has(coordinateKey)) return false;
+          const normalizedName = candidateName.toLowerCase();
+          const coordinateKey = `${normalizedName}|${Number(candidate.point?.lat ?? point.lat).toFixed(5)}|${Number(candidate.point?.lon ?? point.lon).toFixed(5)}`;
+          if (
+            usedExternalIds.has(candidate.id) ||
+            usedNamesAndCoordinates.has(coordinateKey) ||
+            usedNormalizedNames.has(normalizedName)
+          ) {
+            return false;
+          }
           usedExternalIds.add(candidate.id);
+          usedNormalizedNames.add(normalizedName);
           usedNamesAndCoordinates.add(coordinateKey);
           return true;
         })
