@@ -75,15 +75,18 @@ export default function App() {
       : await createTrip(payload);
 
     let status = created.status;
+    let statusStep = null;
     let polls = 0;
     while (status === "GENERATING" && polls < MAX_GENERATION_POLLS) {
       await new Promise((resolve) => setTimeout(resolve, GENERATION_POLL_INTERVAL_MS));
-      status = (await getTripStatus(tripId || created.id)).status;
+      const statusResponse = await getTripStatus(tripId || created.id);
+      status = statusResponse.status;
+      statusStep = statusResponse.step;
       polls += 1;
     }
 
     if (status === "FAILED") {
-      throw new Error("Не удалось сформировать маршрут. Проверьте настройки внешнего API и попробуйте ещё раз.");
+      throw new Error(statusStep || "Не удалось сформировать маршрут. Проверьте настройки внешнего API и попробуйте ещё раз.");
     }
     if (status === "GENERATING") {
       throw new Error("Формирование маршрута занимает слишком много времени. Попробуйте открыть путешествие позже.");

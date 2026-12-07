@@ -197,19 +197,32 @@ export default function TripPlannerForm({ onGenerated, isAuthenticated = true, i
     setError("");
     setGenerating(true);
     setStepIndex(0);
+    timeoutsRef.current.forEach((t) => clearTimeout(t));
+    timeoutsRef.current = [];
+
+    let failed = false;
+    if (onGenerated) {
+      Promise.resolve(
+        onGenerated({ destination, country, startDate, endDate, travelers, budget, pace, categories })
+      ).catch((requestError) => {
+        failed = true;
+        timeoutsRef.current.forEach((t) => clearTimeout(t));
+        timeoutsRef.current = [];
+        setGenerating(false);
+        setDone(false);
+        setError(requestError.message);
+      });
+    }
+
     GEN_STEPS.forEach((_, i) => {
       const t = setTimeout(() => {
+        if (failed) return;
         setStepIndex(i);
         if (i === GEN_STEPS.length - 1) {
           const t2 = setTimeout(() => {
+            if (failed) return;
             setGenerating(false);
             setDone(true);
-            if (onGenerated) {
-              const t3 = setTimeout(() => Promise.resolve(
-                onGenerated({ destination, country, startDate, endDate, travelers, budget, pace, categories })
-              ).catch((requestError) => setError(requestError.message)), 900);
-              timeoutsRef.current.push(t3);
-            }
           }, 700);
           timeoutsRef.current.push(t2);
         }
@@ -730,7 +743,11 @@ export default function TripPlannerForm({ onGenerated, isAuthenticated = true, i
                   Готово — маршрут для «{destination}» на {nights} {nights === 1 ? "ночь" : "ночи"} собран.
                 </div>
               )}
-              {error && <div style={{ marginTop: 10, color: COLORS.warn, fontSize: 12 }}>{error}</div>}
+            </div>
+          )}
+          {error && (
+            <div style={{ marginTop: 12, padding: "10px 14px", background: COLORS.paperDark, border: `1px solid ${COLORS.warn}`, borderRadius: 4, color: COLORS.warn, fontSize: 12.5 }}>
+              {error}
             </div>
           )}
         </div>
