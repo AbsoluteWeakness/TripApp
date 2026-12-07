@@ -144,16 +144,16 @@ function yandexRouteUrl(activities) {
 function yandexWidgetUrl(activity) {
   if (!Number.isFinite(activity?.latitude) || !Number.isFinite(activity?.longitude)) return "";
   const point = `${activity.longitude},${activity.latitude}`;
-  return `https://yandex.ru/map-widget/v1/?ll=${encodeURIComponent(point)}&z=15&pt=${encodeURIComponent(`${point},pm2rdm`)}`;
+  return `https://yandex.ru/map-widget/v1/?ll=${point}&z=16&pt=${point},pm2rdm`;
 }
 
 function RouteMap({ activities, selectedActivity, onSelect }) {
   const mapContainerRef = useRef(null);
 
   useEffect(() => {
-    const mappedActivities = activities.filter(
-      (activity) => Number.isFinite(activity.latitude) && Number.isFinite(activity.longitude),
-    );
+    const mappedActivities = activities
+      .map((activity, index) => ({ activity, displayIndex: index + 1 }))
+      .filter(({ activity }) => Number.isFinite(activity.latitude) && Number.isFinite(activity.longitude));
     if (!mapContainerRef.current || mappedActivities.length === 0) return undefined;
 
     const map = L.map(mapContainerRef.current, {
@@ -163,24 +163,27 @@ function RouteMap({ activities, selectedActivity, onSelect }) {
       attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>',
     }).addTo(map);
 
-    const points = mappedActivities.map((activity) => [activity.latitude, activity.longitude]);
+    const points = mappedActivities.map(({ activity }) => [activity.latitude, activity.longitude]);
     L.polyline(points, {
       color: COLORS.petrol,
       weight: 4,
       opacity: 0.8,
     }).addTo(map);
 
-    mappedActivities.forEach((activity, index) => {
+    mappedActivities.forEach(({ activity, displayIndex }) => {
       const isSelected = selectedActivity?.id === activity.id;
       const icon = L.divIcon({
         className: "route-marker-wrapper",
-        html: `<span class="route-marker${isSelected ? " route-marker-selected" : ""}">${index + 1}</span>`,
+        html: `<span class="route-marker${isSelected ? " route-marker-selected" : ""}">${displayIndex}</span>`,
         iconSize: [28, 28],
         iconAnchor: [14, 14],
       });
-      L.marker([activity.latitude, activity.longitude], { icon })
+      L.marker([activity.latitude, activity.longitude], {
+        icon,
+        zIndexOffset: isSelected ? 1000 : 0,
+      })
         .addTo(map)
-        .bindTooltip(`${index + 1}. ${activity.name}`)
+        .bindTooltip(`${displayIndex}. ${activity.name}`)
         .on("click", () => onSelect(activity.id));
     });
 
@@ -286,7 +289,8 @@ export default function ItineraryPage({ onBack, trip } = {}) {
   useEffect(() => {
     setDays(trip?.days?.length ? trip.days : INITIAL_DAYS);
     setActiveDay(0);
-  }, [trip?.id]);
+    setSelectedActivityId(null);
+  }, [trip]);
 
   const currentDay = days[activeDay];
   const schedule = useMemo(() => computeSchedule(currentDay.activities), [currentDay]);

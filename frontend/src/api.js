@@ -92,12 +92,17 @@ export function updateActivity(tripId, activityId, placeId) {
 }
 
 function normalizeActivity(activity) {
+  const rawLat = activity.place?.latitude;
+  const rawLon = activity.place?.longitude;
+  const latitude = rawLat !== null && rawLat !== undefined && rawLat !== "" ? Number(rawLat) : Number.NaN;
+  const longitude = rawLon !== null && rawLon !== undefined && rawLon !== "" ? Number(rawLon) : Number.NaN;
+
   return {
     ...activity,
     name: activity.place?.name || "Место без названия",
     category: String(activity.place?.category || "culture").toLowerCase(),
-    latitude: Number(activity.place?.latitude),
-    longitude: Number(activity.place?.longitude),
+    latitude,
+    longitude,
     address: activity.place?.description || "",
     duration: activity.durationMinutes || 0,
     cost: Number(activity.cost || 0),

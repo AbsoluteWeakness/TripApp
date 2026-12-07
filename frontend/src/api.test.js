@@ -103,6 +103,22 @@ describe("API helpers", () => {
     expect(normalizeTrip({}).city).toBe("Неизвестный город");
   });
 
+  it("keeps missing place coordinates as NaN instead of 0", () => {
+    const trip = normalizeTrip({
+      city: "Казань",
+      days: [{
+        id: "day-1",
+        date: "2026-10-20T00:00:00.000Z",
+        activities: [{
+          id: "act-1",
+          place: { name: "Без координат", category: "CULTURE", latitude: null, longitude: null },
+        }],
+      }],
+    });
+    expect(Number.isFinite(trip.days[0].activities[0].latitude)).toBe(false);
+    expect(Number.isFinite(trip.days[0].activities[0].longitude)).toBe(false);
+  });
+
   it("formats date ranges across months and years", () => {
     expect(normalizeTrip({ startDate: "2026-10-22", endDate: "2026-10-24" }).dateRange).toBe("22–24 октября");
     expect(normalizeTrip({ startDate: "2026-10-22", endDate: "2026-12-24" }).dateRange).toBe("22 октября – 24 декабря");
