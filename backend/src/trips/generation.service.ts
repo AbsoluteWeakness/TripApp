@@ -1,5 +1,5 @@
 import { Injectable, Logger } from '@nestjs/common';
-import { Category, Pace } from '@prisma/client';
+import { Category, Pace, Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { PlacesService } from '../places/places.service';
 import { WeatherService } from './weather.service';
@@ -16,6 +16,17 @@ const ACTIVITIES_PER_DAY: Record<Pace, number> = {
   MEDIUM: 6,
   INTENSE: 8,
 };
+
+const DEFAULT_CATEGORIES: Category[] = [
+  'HISTORY',
+  'ARCHITECTURE',
+  'CULTURE',
+  'NATURE',
+  'FOOD',
+  'ENTERTAINMENT',
+];
+
+const MAX_POOL_PER_CATEGORY = 80;
 
 const CATEGORY_WEIGHT: Record<Category, number> = {
   HISTORY: 1,
@@ -90,6 +101,16 @@ export class GenerationService {
     return Math.max(5, Math.round((walkingDistanceKm / WALKING_SPEED_KMH) * 60));
   }
 
+  private resolveActivityCost(category: Category, placeAvgCost: unknown): number {
+    if (placeAvgCost !== null && placeAvgCost !== undefined) {
+      const numeric = Number(placeAvgCost);
+      if (Number.isFinite(numeric) && numeric >= 0) {
+        return Math.round(numeric);
+      }
+    }
+    return Math.max(0, CATEGORY_COST_HEURISTIC[category] ?? 0);
+  }
+
   private placeFingerprint(place: { name?: unknown; latitude?: number; longitude?: number }): string {
     const rawName = typeof place?.name === 'string' ? place.name : String(place?.name ?? '');
     return `${rawName.trim().toLowerCase()}|${Number(place?.latitude ?? 0).toFixed(5)}|${Number(place?.longitude ?? 0).toFixed(5)}`;
@@ -158,42 +179,90 @@ export class GenerationService {
 
       await this.setStep(tripId, 'Подбираем места');
       const categories = trip.preferences.map((p) => p.category);
+      const selectedCategories = categories.length ? categories : DEFAULT_CATEGORIES;
       const tripDays = this.countTripDays(trip.startDate, trip.endDate);
-      const nights = this.countNights(trip.startDate, trip.endDate);
       const perDay = ACTIVITIES_PER_DAY[trip.pace];
       const forecast = await this.weather.getDailyForecast(point.lat, point.lon, trip.startDate);
       const totalNeeded = tripDays * perDay;
-      // берём с запасом по каждой категории — часть отсеется бюджетом/дублями
-      const perCategoryLimit = Math.max(3, Math.ceil((totalNeeded * 1.3) / Math.max(1, categories.length)));
+      // берём с запасом по каждой категории — часть отсеется дублями,
+      // но ограничиваем пул, чтобы не превышать лимит Geoapify (500) на длинных поездках
+      const perCategoryLimit = Math.min(
+        MAX_POOL_PER_CATEGORY,
+        Math.max(3, Math.ceil((totalNeeded * 1.3) / Math.max(1, selectedCategories.length))),
+      );
 
       const byCategory = await this.places.fetchAndCachePlaces(
         trip.city,
         point,
-        categories.length ? categories : ['CULTURE'],
+        selectedCategories,
         perCategoryLimit,
       );
 
-      const selectedGroups = byCategory.filter((group) => group.places.length > 0);
+      const isTightBudget = Number(trip.budget) < totalNeeded * 300;
+      const selectedGroups = byCategory
+        .filter((group) => group.places.length > 0)
+        .map((group) => ({
+          category: group.category,
+          places: isTightBudget
+            ? [...group.places].sort(
+                (a, b) => this.resolveActivityCost(group.category, a.avgCost) - this.resolveActivityCost(group.category, b.avgCost),
+              )
+            : group.places,
+        }))
+        .sort((a, b) => {
+          if (!isTightBudget) return 0;
+          const costA = CATEGORY_COST_HEURISTIC[a.category] ?? 0;
+          const costB = CATEGORY_COST_HEURISTIC[b.category] ?? 0;
+          return costA - costB;
+        });
       const categoryLimit = Math.max(1, Math.ceil(totalNeeded / Math.max(1, selectedGroups.length)));
       const categoryCounts = new Map<Category, number>();
       const pool: { category: Category; place: (typeof byCategory)[number]['places'][number] }[] = [];
 
-      for (let round = 0; pool.length < totalNeeded && round < categoryLimit; round++) {
-        for (const group of selectedGroups) {
-          if (pool.length >= totalNeeded) break;
-          const place = group.places[round];
-          if (!place) continue;
-          pool.push({ category: group.category, place });
-          categoryCounts.set(group.category, (categoryCounts.get(group.category) ?? 0) + 1);
-        }
-      }
+      if (isTightBudget) {
+        let remainingBudget = Math.max(0, Number(trip.budget));
+        const allCandidates = selectedGroups
+          .flatMap((group) => group.places.map((place) => ({
+            category: group.category,
+            place,
+            cost: this.resolveActivityCost(group.category, place.avgCost),
+          })))
+          .sort((a, b) => a.cost - b.cost);
 
-      if (pool.length < totalNeeded) {
-        for (const group of byCategory) {
-          for (const place of group.places) {
+        for (const item of allCandidates) {
+          if (pool.length >= totalNeeded) break;
+          if (item.cost === 0 || item.cost <= remainingBudget) {
+            pool.push({ category: item.category, place: item.place });
+            remainingBudget -= item.cost;
+          }
+        }
+
+        if (pool.length < perDay) {
+          for (const item of allCandidates) {
+            if (pool.length >= perDay) break;
+            if (!pool.some((existing) => existing.place.id === item.place.id)) {
+              pool.push({ category: item.category, place: item.place });
+            }
+          }
+        }
+      } else {
+        for (let round = 0; pool.length < totalNeeded && round < categoryLimit; round++) {
+          for (const group of selectedGroups) {
             if (pool.length >= totalNeeded) break;
-            if (!pool.some((item) => item.place.id === place.id)) {
-              pool.push({ category: group.category, place });
+            const place = group.places[round];
+            if (!place) continue;
+            pool.push({ category: group.category, place });
+            categoryCounts.set(group.category, (categoryCounts.get(group.category) ?? 0) + 1);
+          }
+        }
+
+        if (pool.length < totalNeeded) {
+          for (const group of byCategory) {
+            for (const place of group.places) {
+              if (pool.length >= totalNeeded) break;
+              if (!pool.some((item) => item.place.id === place.id)) {
+                pool.push({ category: group.category, place });
+              }
             }
           }
         }
@@ -219,6 +288,9 @@ export class GenerationService {
       return forecast.get(date.toISOString().slice(0, 10))?.isPoorWeather ?? false;
       });
       const selectionByDay = distributeItemsAcrossDays(uniquePool, perDay, poorWeatherByDay, true);
+      const freePool = uniquePool.filter((item) => this.resolveActivityCost(item.category, item.place.avgCost) === 0);
+      const tripBudget = Math.max(0, Number(trip.budget));
+      let runningSpend = 0;
 
       for (let dayNumber = 1; dayNumber <= tripDays; dayNumber++) {
         const date = new Date(trip.startDate);
@@ -242,41 +314,51 @@ export class GenerationService {
         const dayItems = [...orderedDaytime, ...orderedNightlife];
 
         let minutesCursor = DAY_START_MINUTES;
+        const activityRows: Prisma.ActivityCreateManyInput[] = [];
+        const dayPlaceIds = new Set(dayItems.map((item) => item.place.id));
         for (let idx = 0; idx < dayItems.length; idx++) {
-          const { category, place } = dayItems[idx];
+          let { category, place } = dayItems[idx];
+          let cost = this.resolveActivityCost(category, place.avgCost);
+          if (isTightBudget && runningSpend + cost > tripBudget && freePool.length > 0) {
+            const freeReplacement =
+              freePool.find((candidate) => !dayPlaceIds.has(candidate.place.id)) ??
+              freePool[idx % freePool.length];
+            if (freeReplacement) {
+              dayPlaceIds.delete(place.id);
+              category = freeReplacement.category;
+              place = freeReplacement.place;
+              dayPlaceIds.add(place.id);
+              cost = 0;
+            }
+          }
           if (category === 'NIGHTLIFE') {
             minutesCursor = Math.max(minutesCursor, 20 * 60);
           }
           const duration = CATEGORY_DURATION_MINUTES[category] ?? 60;
           const travel = idx < dayItems.length - 1
-            ? this.walkingMinutes(dayItems[idx].place, dayItems[idx + 1].place)
+            ? this.walkingMinutes(place, dayItems[idx + 1].place)
             : 0;
-          const averageCheck = Math.round(
-            Number(trip.budget) / Math.max(1, nights * 3 * Math.max(1, Number(trip.travelers))),
-          );
-          const heuristicCost = CATEGORY_COST_HEURISTIC[category] ?? 0;
-          const cost = category === 'FOOD'
-            ? Math.min(averageCheck, 1500)
-            : Math.min(averageCheck, Math.max(0, heuristicCost));
+          runningSpend += cost;
 
           const start = new Date(date);
           start.setHours(0, minutesCursor, 0, 0);
           const end = new Date(start.getTime() + duration * 60_000);
 
-          await this.prisma.activity.create({
-            data: {
-              tripDayId: day.id,
-              placeId: place.id,
-              orderIndex: idx,
-              startTime: start,
-              endTime: end,
-              durationMinutes: duration,
-              travelToNextMinutes: travel,
-              cost,
-            },
+          activityRows.push({
+            tripDayId: day.id,
+            placeId: place.id,
+            orderIndex: idx,
+            startTime: start,
+            endTime: end,
+            durationMinutes: duration,
+            travelToNextMinutes: travel,
+            cost,
           });
 
           minutesCursor += duration + travel;
+        }
+        if (activityRows.length > 0) {
+          await this.prisma.activity.createMany({ data: activityRows });
         }
       }
 
@@ -301,10 +383,13 @@ export class GenerationService {
     } catch (err) {
       const cause = (err as any)?.cause?.message ? ` (причина: ${(err as any).cause.message})` : '';
       this.logger.error(`Генерация путешествия ${tripId} упала: ${(err as Error).message}${cause}`);
+      const failureReason = (err as Error).message.includes('Не удалось найти город')
+        ? 'Направление не найдено'
+        : null;
       // updateMany не бросает, если путешествие уже удалили во время генерации
       await this.prisma.trip.updateMany({
         where: { id: tripId },
-        data: { status: 'FAILED', currentStep: null },
+        data: { status: 'FAILED', currentStep: failureReason },
       });
     }
   }
@@ -326,7 +411,7 @@ export class GenerationService {
     if (!point) throw new Error(`Не удалось определить координаты города «${trip.city}»`);
 
     const categories = trip.preferences.map((preference) => preference.category);
-    const selectedCategories: Category[] = categories.length ? categories : ['CULTURE'];
+    const selectedCategories: Category[] = categories.length ? categories : DEFAULT_CATEGORIES;
     const perDay = ACTIVITIES_PER_DAY[trip.pace];
     const byCategory = await this.places.fetchAndCachePlaces(
       trip.city,
@@ -369,13 +454,7 @@ export class GenerationService {
       const travel = index < dayItems.length - 1
         ? this.walkingMinutes(dayItems[index].place, dayItems[index + 1].place)
         : 0;
-      const averageCheck = Math.round(
-        Number(trip.budget) / Math.max(1, this.countNights(trip.startDate, trip.endDate) * 3 * Math.max(1, trip.travelers)),
-      );
-      const heuristicCost = CATEGORY_COST_HEURISTIC[category] ?? 0;
-      const cost = category === 'FOOD'
-        ? Math.min(averageCheck, 1500)
-        : Math.min(averageCheck, Math.max(0, heuristicCost));
+      const cost = this.resolveActivityCost(category, place.avgCost);
       const start = new Date(day.date);
       start.setHours(0, minutesCursor, 0, 0);
       const end = new Date(start.getTime() + duration * 60_000);
