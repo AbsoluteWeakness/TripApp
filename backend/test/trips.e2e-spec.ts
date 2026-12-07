@@ -130,17 +130,14 @@ describe('Trips (e2e)', () => {
     expect(rainyDayAlternatives.every((activity) => !laterDayPlaceIds.has(activity.placeId))).toBe(true);
   });
 
-  it('помечает путешествие FAILED, если город не нашёлся', async () => {
+  it('отклоняет создание путешествия, если город не нашёлся', async () => {
     const { token } = await registerAndLogin('fail@example.com');
 
-    const createRes = await request(app.getHttpServer())
+    await request(app.getHttpServer())
       .post('/api/v1/trips')
       .set('Authorization', `Bearer ${token}`)
       .send(validTripPayload({ city: 'nowhere-unknown-city' }))
-      .expect(201);
-
-    const finalStatus = await waitForTripReady(prisma, createRes.body.id);
-    expect(finalStatus).toBe('FAILED');
+      .expect(400);
   });
 
   it('отклоняет дату начала в прошлом', async () => {

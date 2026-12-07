@@ -59,11 +59,18 @@ export class TripsService {
 
   async create(userId: string, dto: CreateTripDto) {
     this.validateTripDates(dto.startDate, dto.endDate);
+    const point = await this.places.geocodeCity(dto.city);
+    if (!point) {
+      throw new BadRequestException('Направление не найдено');
+    }
+
     const trip = await this.prisma.trip.create({
       data: {
         userId,
         city: dto.city,
-        country: dto.country,
+        country: dto.country ?? point.country ?? undefined,
+        latitude: point.lat,
+        longitude: point.lon,
         startDate: new Date(dto.startDate),
         endDate: new Date(dto.endDate),
         travelers: dto.travelers,
