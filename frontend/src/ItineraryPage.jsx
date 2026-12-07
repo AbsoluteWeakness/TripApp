@@ -393,11 +393,19 @@ export default function ItineraryPage({ onBack, trip } = {}) {
       if (result.trip?.days) {
         setDays(result.trip.days.map(normalizeDay));
       }
-      setBudgetMessage(
-        result.changed > 0
-          ? `Заменено активностей: ${result.changed}`
-          : "Более дешёвых альтернатив с ценами не найдено",
-      );
+      if (result.warning) {
+        setBudgetMessage(
+          result.changed > 0
+            ? `Заменено активностей: ${result.changed}. ${result.warning}`
+            : result.warning,
+        );
+      } else {
+        setBudgetMessage(
+          result.changed > 0
+            ? `Заменено активностей: ${result.changed}`
+            : "Более дешёвых альтернатив с ценами не найдено",
+        );
+      }
     } catch (requestError) {
       setBudgetMessage(requestError.message);
     } finally {
@@ -545,6 +553,22 @@ export default function ItineraryPage({ onBack, trip } = {}) {
                 {Math.abs(remaining).toLocaleString("ru-RU")} ₽
               </span>
             </div>
+            {overBudget && trip?.id && (
+              <div style={{ marginTop: 10, paddingTop: 10, borderTop: `1px dashed ${COLORS.line}`, display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, flexWrap: "wrap" }}>
+                <span style={{ fontSize: 11.5, color: COLORS.warn }}>Попробовать подобрать более доступные места?</span>
+                <button
+                  type="button"
+                  onClick={handleOptimizeBudget}
+                  disabled={budgetOptimizing}
+                  style={{ border: `1px solid ${COLORS.warn}`, borderRadius: 3, background: "transparent", color: COLORS.warn, padding: "6px 9px", fontSize: 11.5, cursor: budgetOptimizing ? "default" : "pointer", opacity: budgetOptimizing ? 0.6 : 1 }}
+                >
+                  {budgetOptimizing ? "Проверяем…" : "Оптимизировать"}
+                </button>
+              </div>
+            )}
+            {budgetMessage && (
+              <div style={{ marginTop: 8, fontSize: 11.5, color: overBudget ? COLORS.warn : COLORS.inkSoft }}>{budgetMessage}</div>
+            )}
           </div>
         </div>
 
@@ -767,16 +791,28 @@ export default function ItineraryPage({ onBack, trip } = {}) {
                   {selectedActivity.address && (
                     <div style={{ marginTop: 10, fontSize: 12, color: COLORS.inkSoft }}>{selectedActivity.address}</div>
                   )}
-                  {yandexPlaceUrl(selectedActivity) && (
-                    <a
-                      href={yandexPlaceUrl(selectedActivity)}
-                      target="_blank"
-                      rel="noreferrer"
-                      style={{ display: "inline-flex", alignItems: "center", gap: 6, marginTop: 12, color: COLORS.petrol, fontSize: 12.5 }}
-                    >
-                      Открыть место на карте <ExternalLink size={13} />
-                    </a>
-                  )}
+                  <div style={{ display: "flex", gap: 14, flexWrap: "wrap", marginTop: 12 }}>
+                    {yandexPlaceUrl(selectedActivity) && (
+                      <a
+                        href={yandexPlaceUrl(selectedActivity)}
+                        target="_blank"
+                        rel="noreferrer"
+                        style={{ display: "inline-flex", alignItems: "center", gap: 6, color: COLORS.petrol, fontSize: 12.5 }}
+                      >
+                        Открыть место на карте <ExternalLink size={13} />
+                      </a>
+                    )}
+                    {!/[а-яА-ЯёЁ]/.test(selectedActivity.name || "") && (
+                      <a
+                        href={`https://translate.google.com/?sl=auto&tl=ru&text=${encodeURIComponent([selectedActivity.name, selectedActivity.address].filter(Boolean).join("\n"))}`}
+                        target="_blank"
+                        rel="noreferrer"
+                        style={{ display: "inline-flex", alignItems: "center", gap: 6, color: COLORS.petrol, fontSize: 12.5 }}
+                      >
+                        Перевести <ExternalLink size={13} />
+                      </a>
+                    )}
+                  </div>
                   {trip?.id && (
                     <div style={{ marginTop: 14 }}>
                       <div style={{ display: "flex", gap: 14, flexWrap: "wrap" }}>
@@ -834,22 +870,6 @@ export default function ItineraryPage({ onBack, trip } = {}) {
             </div>
           </div>
         </div>
-            {overBudget && trip?.id && (
-              <div style={{ marginTop: 8, display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, flexWrap: "wrap" }}>
-                <span style={{ fontSize: 11.5, color: COLORS.warn }}>Попробовать подобрать более доступные места?</span>
-                <button
-                  type="button"
-                  onClick={handleOptimizeBudget}
-                  disabled={budgetOptimizing}
-                  style={{ border: `1px solid ${COLORS.warn}`, borderRadius: 3, background: "transparent", color: COLORS.warn, padding: "6px 9px", fontSize: 11.5, cursor: budgetOptimizing ? "default" : "pointer", opacity: budgetOptimizing ? 0.6 : 1 }}
-                >
-                  {budgetOptimizing ? "Проверяем…" : "Оптимизировать"}
-                </button>
-              </div>
-            )}
-            {budgetMessage && (
-              <div style={{ marginTop: 8, fontSize: 11.5, color: COLORS.inkSoft }}>{budgetMessage}</div>
-            )}
 
         {isAssistantOpen && (
           <div
