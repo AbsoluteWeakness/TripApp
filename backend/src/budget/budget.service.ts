@@ -1,9 +1,23 @@
 import { ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
+import { Category } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
+import { CATEGORY_COST_HEURISTIC } from '../places/kinds-map';
+
+const FREE_CATEGORIES: Category[] = ['NATURE', 'ARCHITECTURE', 'SHOPPING'];
 
 @Injectable()
 export class BudgetService {
   constructor(private prisma: PrismaService) {}
+
+  private resolvePlaceCost(category: Category, avgCost: unknown): number {
+    if (avgCost !== null && avgCost !== undefined) {
+      const numeric = Number(avgCost);
+      if (Number.isFinite(numeric) && numeric >= 0) {
+        return Math.round(numeric);
+      }
+    }
+    return Math.max(0, CATEGORY_COST_HEURISTIC[category] ?? 0);
+  }
 
   private async getOwnedTrip(tripId: string, userId: string) {
     const trip = await this.prisma.trip.findUnique({
@@ -48,33 +62,53 @@ export class BudgetService {
 
     if (estimatedSpend > budget) {
       const usedPlaceIds = new Set(activities.map((activity) => activity.placeId));
-      const categories = [...new Set(activities.map((activity) => activity.place.category))];
-      const alternatives = await this.prisma.place.findMany({
+      const categories = [
+        ...new Set([
+          ...activities.map((activity) => activity.place.category),
+          ...FREE_CATEGORIES,
+        ]),
+      ];
+      const rawAlternatives = await this.prisma.place.findMany({
         where: {
           city: trip.city,
           category: { in: categories },
-          avgCost: { not: null },
-          id: { notIn: [...usedPlaceIds] },
         },
-        orderBy: { avgCost: 'asc' },
       });
+      const alternatives = rawAlternatives
+        .map((place) => ({
+          ...place,
+          effectiveCost: this.resolvePlaceCost(place.category, place.avgCost),
+        }))
+        .sort((a, b) => a.effectiveCost - b.effectiveCost);
 
       for (const activity of [...activities].sort((first, second) => Number(second.cost) - Number(first.cost))) {
         if (estimatedSpend <= budget) break;
-        const alternative = alternatives.find(
-          (place) =>
-            place.category === activity.place.category &&
-            Number(place.avgCost) < Number(activity.cost) &&
-            !usedPlaceIds.has(place.id),
-        );
+        const currentCost = Number(activity.cost);
+        const alternative =
+          alternatives.find(
+            (place) =>
+              place.category === activity.place.category &&
+              place.effectiveCost < currentCost &&
+              !usedPlaceIds.has(place.id),
+          ) ??
+          alternatives.find(
+            (place) =>
+              place.effectiveCost < currentCost &&
+              !usedPlaceIds.has(place.id),
+          ) ??
+          alternatives.find(
+            (place) =>
+              place.effectiveCost === 0 &&
+              place.effectiveCost < currentCost,
+          );
         if (!alternative) continue;
 
         await this.prisma.activity.update({
           where: { id: activity.id },
-          data: { placeId: alternative.id, cost: alternative.avgCost ?? 0 },
+          data: { placeId: alternative.id, cost: alternative.effectiveCost },
         });
         usedPlaceIds.add(alternative.id);
-        estimatedSpend -= Number(activity.cost) - Number(alternative.avgCost);
+        estimatedSpend -= currentCost - alternative.effectiveCost;
         changed += 1;
       }
     }
@@ -95,9 +129,16 @@ export class BudgetService {
       },
     });
 
+    const overBudget = estimatedSpend > budget;
+    const warning = overBudget
+      ? 'Невозможно полностью уложиться в указанный бюджет с текущим набором активностей. Увеличьте бюджет или удалите часть платных мест.'
+      : null;
+
     return {
       ...(await this.summary(tripId, userId)),
       changed,
+      overBudget,
+      warning,
       trip: updatedTrip,
     };
   }
