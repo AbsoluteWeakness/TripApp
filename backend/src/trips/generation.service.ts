@@ -4,12 +4,14 @@ import { PrismaService } from '../prisma/prisma.service';
 import { PlacesService } from '../places/places.service';
 import { WeatherService } from './weather.service';
 import { CATEGORY_COST_HEURISTIC } from '../places/kinds-map';
-import { distributeItemsAcrossDays, selectBalancedDayItems } from './distribute-days';
-
-const DAY_START_MINUTES = 9 * 60; // 09:00
-const WALKING_SPEED_KMH = 4.5;
-const CITY_ROUTE_DETOUR_FACTOR = 1.25;
-const CENTRAL_START_RADIUS_KM = 4;
+import { selectBalancedDayItems } from './distribute-days';
+import {
+  buildDayScheduleTimings,
+  centroidOf,
+  clusterDaysByProximity,
+  distanceKm,
+  optimizeDayRoute,
+} from './route-optimize';
 
 const ACTIVITIES_PER_DAY: Record<Pace, number> = {
   RELAXED: 4,
@@ -27,30 +29,6 @@ const DEFAULT_CATEGORIES: Category[] = [
 ];
 
 const MAX_POOL_PER_CATEGORY = 80;
-
-const CATEGORY_WEIGHT: Record<Category, number> = {
-  HISTORY: 1,
-  ARCHITECTURE: 1,
-  CULTURE: 1,
-  FOOD: 1,
-  NATURE: 1,
-  ENTERTAINMENT: 1,
-  SHOPPING: 1,
-  NIGHTLIFE: 1,
-};
-
-// Длительность посещения по категории — тоже эвристика (см. kinds-map.ts
-// для того же по деньгам): музей — дольше, смотровая площадка — короче.
-const CATEGORY_DURATION_MINUTES: Record<Category, number> = {
-  HISTORY: 60,
-  ARCHITECTURE: 40,
-  CULTURE: 90,
-  FOOD: 60,
-  NATURE: 50,
-  ENTERTAINMENT: 90,
-  SHOPPING: 70,
-  NIGHTLIFE: 100,
-};
 
 @Injectable()
 export class GenerationService {
@@ -78,29 +56,6 @@ export class GenerationService {
     await this.prisma.trip.update({ where: { id: tripId }, data: { currentStep } });
   }
 
-  private distanceKm(
-    first: { latitude: number; longitude: number },
-    second: { latitude: number; longitude: number },
-  ): number {
-    const earthRadiusKm = 6371;
-    const latitudeDelta = ((second.latitude - first.latitude) * Math.PI) / 180;
-    const longitudeDelta = ((second.longitude - first.longitude) * Math.PI) / 180;
-    const firstLatitude = (first.latitude * Math.PI) / 180;
-    const secondLatitude = (second.latitude * Math.PI) / 180;
-    const arc = Math.sin(latitudeDelta / 2) ** 2
-      + Math.cos(firstLatitude) * Math.cos(secondLatitude) * Math.sin(longitudeDelta / 2) ** 2;
-
-    return earthRadiusKm * 2 * Math.atan2(Math.sqrt(arc), Math.sqrt(1 - arc));
-  }
-
-  private walkingMinutes(
-    first: { latitude: number; longitude: number },
-    second: { latitude: number; longitude: number },
-  ): number {
-    const walkingDistanceKm = this.distanceKm(first, second) * CITY_ROUTE_DETOUR_FACTOR;
-    return Math.max(5, Math.round((walkingDistanceKm / WALKING_SPEED_KMH) * 60));
-  }
-
   private resolveActivityCost(category: Category, placeAvgCost: unknown): number {
     if (placeAvgCost !== null && placeAvgCost !== undefined) {
       const numeric = Number(placeAvgCost);
@@ -114,61 +69,6 @@ export class GenerationService {
   private placeFingerprint(place: { name?: unknown; latitude?: number; longitude?: number }): string {
     const rawName = typeof place?.name === 'string' ? place.name : String(place?.name ?? '');
     return `${rawName.trim().toLowerCase()}|${Number(place?.latitude ?? 0).toFixed(5)}|${Number(place?.longitude ?? 0).toFixed(5)}`;
-  }
-
-  private orderByWalkingDistance<T extends { category?: Category; place: { latitude: number; longitude: number } }>(
-    items: T[],
-    origin: { latitude: number; longitude: number },
-  ): T[] {
-    if (items.length <= 1) return [...items];
-
-    const centralItems = items.filter(
-      (item) => this.distanceKm(origin, item.place) <= CENTRAL_START_RADIUS_KM,
-    );
-    const startCandidates = centralItems.length ? centralItems : items;
-    const totalFood = items.filter((item) => item.category === 'FOOD').length;
-    const totalNonFood = items.length - totalFood;
-    const preferredStartPool = totalFood > totalNonFood
-      ? startCandidates.filter((item) => item.category === 'FOOD')
-      : startCandidates;
-    const effectiveStartPool = preferredStartPool.length > 0 ? preferredStartPool : startCandidates;
-
-    const first = effectiveStartPool[Math.floor(Math.random() * effectiveStartPool.length)];
-    const remaining = items.filter((item) => item !== first);
-    const ordered: T[] = [];
-    ordered.push(first);
-    let current = first.place;
-
-    while (remaining.length > 0) {
-      const previousCategory = ordered[ordered.length - 1].category;
-      const remainingFood = remaining.filter((item) => item.category === 'FOOD').length;
-      const remainingNonFood = remaining.length - remainingFood;
-
-      let allowedCandidates = remaining;
-      if (previousCategory === 'FOOD' && remainingNonFood > 0) {
-        allowedCandidates = remaining.filter((item) => item.category !== 'FOOD');
-      } else if (previousCategory !== 'FOOD' && remainingFood > remainingNonFood && remainingFood > 0) {
-        allowedCandidates = remaining.filter((item) => item.category === 'FOOD');
-      }
-
-      let nearestCandidate = allowedCandidates[0];
-      let nearestDistance = Number.POSITIVE_INFINITY;
-
-      for (const item of allowedCandidates) {
-        const distance = this.distanceKm(current, item.place);
-        if (distance < nearestDistance) {
-          nearestDistance = distance;
-          nearestCandidate = item;
-        }
-      }
-
-      const removeIndex = remaining.indexOf(nearestCandidate);
-      const [nearest] = remaining.splice(removeIndex, 1);
-      ordered.push(nearest);
-      current = nearest.place;
-    }
-
-    return ordered;
   }
 
   async generateForTrip(tripId: string): Promise<void> {
@@ -203,11 +103,11 @@ export class GenerationService {
       const perDay = ACTIVITIES_PER_DAY[trip.pace];
       const forecast = await this.weather.getDailyForecast(point.lat, point.lon, trip.startDate);
       const totalNeeded = tripDays * perDay;
-      // берём с запасом по каждой категории — часть отсеется дублями,
+      // берём с запасом по каждой категории — чтобы кластеризация по районам имела выбор даже на последние дни,
       // но ограничиваем пул, чтобы не превышать лимит Geoapify (500) на длинных поездках
       const perCategoryLimit = Math.min(
         MAX_POOL_PER_CATEGORY,
-        Math.max(3, Math.ceil((totalNeeded * 1.3) / Math.max(1, selectedCategories.length))),
+        Math.max(6, Math.ceil((totalNeeded * 2) / Math.max(1, selectedCategories.length))),
       );
 
       const byCategory = await this.places.fetchAndCachePlaces(
@@ -265,17 +165,18 @@ export class GenerationService {
           }
         }
       } else {
+        const poolTarget = Math.min(totalNeeded * 2, MAX_POOL_PER_CATEGORY * Math.max(1, selectedGroups.length));
         const hasNonFoodGroups = selectedGroups.some((group) => group.category !== 'FOOD');
         const totalNonFoodPlaces = selectedGroups
           .filter((group) => group.category !== 'FOOD')
           .reduce((sum, group) => sum + group.places.length, 0);
         const maxFoodPlaces = hasNonFoodGroups
-          ? Math.max(1, Math.min(Math.floor(totalNeeded / 2), totalNonFoodPlaces))
-          : totalNeeded;
+          ? Math.max(1, Math.min(Math.floor(poolTarget / 2), totalNonFoodPlaces))
+          : poolTarget;
 
-        for (let round = 0; pool.length < totalNeeded && round < categoryLimit; round++) {
+        for (let round = 0; pool.length < poolTarget && round < categoryLimit * 2; round++) {
           for (const group of selectedGroups) {
-            if (pool.length >= totalNeeded) break;
+            if (pool.length >= poolTarget) break;
             if (group.category === 'FOOD' && (categoryCounts.get('FOOD') ?? 0) >= maxFoodPlaces) {
               continue;
             }
@@ -308,20 +209,17 @@ export class GenerationService {
       });
 
       await this.setStep(tripId, 'Оптимизируем маршрут');
-      // TODO: здесь по-хорошему должна быть настоящая оптимизация порядка
-      // посещения по расстоянию (например, ближайший сосед / 2-opt).
-      // Пока порядок внутри дня — как пришло из pool (по рейтингу/категории).
 
       await this.prisma.tripDay.deleteMany({ where: { tripId } });
 
-      // Раскладка по дням без дублей: учитывает плохую погоду и помнит уже
-      // занятые места (см. distribute-days.ts)
+      // Кластеризация по районам + учёт плохой погоды + 2-opt оптимизация порядка
       const poorWeatherByDay = Array.from({ length: tripDays }, (_, index) => {
-      const date = new Date(trip.startDate);
-      date.setDate(date.getDate() + index);
-      return forecast.get(date.toISOString().slice(0, 10))?.isPoorWeather ?? false;
+        const date = new Date(trip.startDate);
+        date.setDate(date.getDate() + index);
+        return forecast.get(date.toISOString().slice(0, 10))?.isPoorWeather ?? false;
       });
-      const selectionByDay = distributeItemsAcrossDays(uniquePool, perDay, poorWeatherByDay, true);
+      const cityOrigin = { latitude: point.lat, longitude: point.lon };
+      const selectionByDay = clusterDaysByProximity(uniquePool, perDay, poorWeatherByDay, cityOrigin, true);
       const freePool = uniquePool.filter((item) => this.resolveActivityCost(item.category, item.place.avgCost) === 0);
       const tripBudget = Math.max(0, Number(trip.budget));
       let runningSpend = 0;
@@ -333,30 +231,21 @@ export class GenerationService {
         const day = await this.prisma.tripDay.create({ data: { tripId, dayNumber, date } });
 
         const currentDaySelection = selectionByDay[dayNumber - 1] ?? [];
-        const daytimeItems = currentDaySelection.filter((item) => item.category !== 'NIGHTLIFE');
-        const nightlifeItems = currentDaySelection.filter((item) => item.category === 'NIGHTLIFE');
-
-        const orderedDaytime = this.orderByWalkingDistance(
-          daytimeItems,
-          { latitude: point.lat, longitude: point.lon },
+        const dayPlaceIds = new Set(currentDaySelection.map((item) => item.place.id));
+        const dayCentroid = centroidOf(
+          currentDaySelection.map((item) => item.place),
+          cityOrigin,
         );
-        const lastDaytimePoint = orderedDaytime.length > 0
-          ? orderedDaytime[orderedDaytime.length - 1].place
-          : { latitude: point.lat, longitude: point.lon };
-        const orderedNightlife = this.orderByWalkingDistance(nightlifeItems, lastDaytimePoint);
-
-        const dayItems = [...orderedDaytime, ...orderedNightlife];
-
-        let minutesCursor = DAY_START_MINUTES;
-        const activityRows: Prisma.ActivityCreateManyInput[] = [];
-        const dayPlaceIds = new Set(dayItems.map((item) => item.place.id));
-        for (let idx = 0; idx < dayItems.length; idx++) {
-          let { category, place } = dayItems[idx];
+        const nearbyFreePool = [...freePool].sort(
+          (a, b) => distanceKm(dayCentroid, a.place) - distanceKm(dayCentroid, b.place),
+        );
+        const budgetAdjusted = currentDaySelection.map((item, idx) => {
+          let { category, place } = item;
           let cost = this.resolveActivityCost(category, place.avgCost);
-          if (isTightBudget && runningSpend + cost > tripBudget && freePool.length > 0) {
+          if (isTightBudget && runningSpend + cost > tripBudget && nearbyFreePool.length > 0) {
             const freeReplacement =
-              freePool.find((candidate) => !dayPlaceIds.has(candidate.place.id)) ??
-              freePool[idx % freePool.length];
+              nearbyFreePool.find((candidate) => !dayPlaceIds.has(candidate.place.id)) ??
+              nearbyFreePool[idx % nearbyFreePool.length];
             if (freeReplacement) {
               dayPlaceIds.delete(place.id);
               category = freeReplacement.category;
@@ -365,32 +254,27 @@ export class GenerationService {
               cost = 0;
             }
           }
-          if (category === 'NIGHTLIFE') {
-            minutesCursor = Math.max(minutesCursor, 20 * 60);
-          }
-          const duration = CATEGORY_DURATION_MINUTES[category] ?? 60;
-          const travel = idx < dayItems.length - 1
-            ? this.walkingMinutes(place, dayItems[idx + 1].place)
-            : 0;
           runningSpend += cost;
+          return { category, place, cost };
+        });
 
-          const start = new Date(date);
-          start.setHours(0, minutesCursor, 0, 0);
-          const end = new Date(start.getTime() + duration * 60_000);
+        const daytimeItems = budgetAdjusted.filter((item) => item.category !== 'NIGHTLIFE');
+        const nightlifeItems = budgetAdjusted.filter((item) => item.category === 'NIGHTLIFE');
 
-          activityRows.push({
-            tripDayId: day.id,
-            placeId: place.id,
-            orderIndex: idx,
-            startTime: start,
-            endTime: end,
-            durationMinutes: duration,
-            travelToNextMinutes: travel,
-            cost,
-          });
+        const orderedDaytime = optimizeDayRoute(daytimeItems, cityOrigin);
+        const lastDaytimePoint = orderedDaytime.length > 0
+          ? orderedDaytime[orderedDaytime.length - 1].place
+          : cityOrigin;
+        const orderedNightlife = optimizeDayRoute(nightlifeItems, lastDaytimePoint);
 
-          minutesCursor += duration + travel;
-        }
+        const dayItems = [...orderedDaytime, ...orderedNightlife];
+        const timings = buildDayScheduleTimings(dayItems, date);
+        const activityRows: Prisma.ActivityCreateManyInput[] = dayItems.map((item, idx) => ({
+          tripDayId: day.id,
+          placeId: item.place.id,
+          ...timings[idx],
+          cost: item.cost,
+        }));
         if (activityRows.length > 0) {
           await this.prisma.activity.createMany({ data: activityRows });
         }
@@ -462,50 +346,32 @@ export class GenerationService {
     const uniqueCandidates = balancedCandidates.filter(
       (item, index, items) => items.findIndex((candidate) => candidate.place.id === item.place.id) === index,
     );
+    const cityOrigin = { latitude: point.lat, longitude: point.lon };
     const daytimeCandidates = uniqueCandidates.filter((item) => item.category !== 'NIGHTLIFE');
     const nightlifeCandidates = uniqueCandidates.filter((item) => item.category === 'NIGHTLIFE');
 
-    const orderedDaytime = this.orderByWalkingDistance(
-      daytimeCandidates,
-      { latitude: point.lat, longitude: point.lon },
-    );
+    const orderedDaytime = optimizeDayRoute(daytimeCandidates, cityOrigin);
     const lastDaytimePoint = orderedDaytime.length > 0
       ? orderedDaytime[orderedDaytime.length - 1].place
-      : { latitude: point.lat, longitude: point.lon };
-    const orderedNightlife = this.orderByWalkingDistance(nightlifeCandidates, lastDaytimePoint);
+      : cityOrigin;
+    const orderedNightlife = optimizeDayRoute(nightlifeCandidates, lastDaytimePoint);
 
     const dayItems = [...orderedDaytime, ...orderedNightlife];
+    const timings = buildDayScheduleTimings(dayItems, day.date);
 
     await this.prisma.activity.deleteMany({ where: { tripDayId: day.id } });
 
-    let minutesCursor = DAY_START_MINUTES;
     for (let index = 0; index < dayItems.length; index++) {
       const { category, place } = dayItems[index];
-      if (category === 'NIGHTLIFE') {
-        minutesCursor = Math.max(minutesCursor, 20 * 60);
-      }
-      const duration = CATEGORY_DURATION_MINUTES[category] ?? 60;
-      const travel = index < dayItems.length - 1
-        ? this.walkingMinutes(dayItems[index].place, dayItems[index + 1].place)
-        : 0;
       const cost = this.resolveActivityCost(category, place.avgCost);
-      const start = new Date(day.date);
-      start.setHours(0, minutesCursor, 0, 0);
-      const end = new Date(start.getTime() + duration * 60_000);
-
       await this.prisma.activity.create({
         data: {
           tripDayId: day.id,
           placeId: place.id,
-          orderIndex: index,
-          startTime: start,
-          endTime: end,
-          durationMinutes: duration,
-          travelToNextMinutes: travel,
+          ...timings[index],
           cost,
         },
       });
-      minutesCursor += duration + travel;
     }
 
     const activities = await this.prisma.activity.findMany({ where: { tripDay: { tripId } } });
