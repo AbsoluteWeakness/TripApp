@@ -51,6 +51,7 @@ interface RawPlaceDetails {
 export class PlacesService {
   private readonly logger = new Logger(PlacesService.name);
   private readonly apiKey: string | undefined;
+  private readonly translationCache = new Map<string, string>();
 
   constructor(
     private prisma: PrismaService,
@@ -113,6 +114,103 @@ export class PlacesService {
       '',
     );
     return description || null;
+  }
+
+  private needsRussianTranslation(text: string): boolean {
+    const trimmed = text.trim();
+    if (!trimmed || trimmed === 'Unnamed place') return false;
+    const hasNonLatinNonCyrillicScript = /[\u0370-\u03FF\u0590-\u06FF\u0E00-\u0E7F\u10A0-\u10FF\u3040-\u30FF\u3400-\u9FFF\uAC00-\uD7AF]/.test(trimmed);
+    return !/[а-яА-ЯёЁ]/.test(trimmed) || hasNonLatinNonCyrillicScript;
+  }
+
+  private async translateChunkToRussian(texts: string[]): Promise<Map<string, string>> {
+    const translated = new Map<string, string>();
+    if (texts.length === 0) return translated;
+
+    const normalizedInputs = texts.map((text) => text.replace(/\s*\n+\s*/g, ' ').trim());
+    const joined = normalizedInputs.join('\n');
+    const params = new URLSearchParams({
+      client: 'gtx',
+      sl: 'auto',
+      tl: 'ru',
+      dt: 't',
+      q: joined,
+    });
+
+    try {
+      const res = await fetch(`https://translate.googleapis.com/translate_a/single?${params.toString()}`, {
+        signal: AbortSignal.timeout(5000),
+      });
+      if (!res?.ok) return translated;
+
+      const data = await res.json();
+      if (!Array.isArray(data) || !Array.isArray(data[0])) return translated;
+
+      const fullTranslated = data[0]
+        .map((chunk: unknown) => (Array.isArray(chunk) && typeof chunk[0] === 'string' ? chunk[0] : ''))
+        .join('');
+      const lines = fullTranslated.split('\n').map((line: string) => line.trim());
+
+      if (lines.length === texts.length) {
+        texts.forEach((original, index) => {
+          const result = lines[index];
+          if (result) {
+            translated.set(original, result);
+          }
+        });
+      }
+    } catch (err) {
+      this.logger.warn(`translateChunkToRussian failed: ${(err as Error).message}`);
+    }
+
+    return translated;
+  }
+
+  private async translateTextsToRussian(texts: string[]): Promise<Map<string, string>> {
+    const result = new Map<string, string>();
+    const pending: string[] = [];
+
+    for (const raw of texts) {
+      const trimmed = raw.trim();
+      if (!this.needsRussianTranslation(trimmed)) continue;
+      const cached = this.translationCache.get(trimmed);
+      if (cached) {
+        result.set(trimmed, cached);
+        continue;
+      }
+      if (!pending.includes(trimmed)) {
+        pending.push(trimmed);
+      }
+    }
+
+    const CHUNK_SIZE = 15;
+    for (let i = 0; i < pending.length; i += CHUNK_SIZE) {
+      const chunk = pending.slice(i, i + CHUNK_SIZE);
+      const chunkResult = await this.translateChunkToRussian(chunk);
+      for (const [source, target] of chunkResult.entries()) {
+        if (this.translationCache.size > 2000) {
+          this.translationCache.clear();
+        }
+        this.translationCache.set(source, target);
+        result.set(source, target);
+      }
+    }
+
+    return result;
+  }
+
+  private localizeCandidateText(text: string, translations: Map<string, string>): string {
+    const trimmed = text.trim();
+    const latinSuffixMatch = trimmed.match(/^(.*?)\s+\(([a-zA-Z0-9\s.'&-]+)\)$/);
+    if (latinSuffixMatch) {
+      const base = latinSuffixMatch[1].trim();
+      const latin = latinSuffixMatch[2].trim();
+      const translatedBase = translations.get(base);
+      if (translatedBase && /[а-яА-ЯёЁ]/.test(translatedBase)) {
+        return `${translatedBase} (${latin})`;
+      }
+    }
+    return translations.get(trimmed) ?? trimmed;
   }
 
   private extractOpeningHours(properties: Record<string, any>): Record<string, unknown> | null {
@@ -277,35 +375,51 @@ export class PlacesService {
       const data = await res.json();
       const features = Array.isArray(data.features) ? data.features : [];
 
-      return features.map((feature) => {
-        const properties = feature.properties ?? {};
-        const coordinates = Array.isArray(feature.geometry?.coordinates)
-          ? feature.geometry.coordinates
-          : [point.lon, point.lat];
+      return features
+        .map((feature) => {
+          const properties = feature.properties ?? {};
+          const coordinates = Array.isArray(feature.geometry?.coordinates)
+            ? feature.geometry.coordinates
+            : [];
 
-        const lon = typeof coordinates[0] === 'number' ? coordinates[0] : point.lon;
-        const lat = typeof coordinates[1] === 'number' ? coordinates[1] : point.lat;
+          const rawLon = typeof coordinates[0] === 'number'
+            ? coordinates[0]
+            : typeof properties.lon === 'number'
+              ? properties.lon
+              : Number.NaN;
+          const rawLat = typeof coordinates[1] === 'number'
+            ? coordinates[1]
+            : typeof properties.lat === 'number'
+              ? properties.lat
+              : Number.NaN;
 
-        const openStatus = this.extractOpenStatus(properties);
+          if (!Number.isFinite(rawLat) || !Number.isFinite(rawLon)) {
+            return null;
+          }
 
-        return {
-          id: properties.place_id ?? `${properties.name ?? 'geoapify'}-${lon}-${lat}`,
-          name: this.extractLocalizedName(properties),
-          point: { lat, lon },
-          rate: properties.rating,
-          preview: properties.datasource?.raw?.image
-            ? { source: properties.datasource.raw.image }
-            : undefined,
-          description: this.extractLocalizedDescription(properties),
-          address: properties.formatted ? { formatted: properties.formatted } : undefined,
-          categories: Array.isArray(properties.categories) ? properties.categories : [],
-          priceLevel: properties.price_level ?? properties.datasource?.raw?.price_level,
-          openingHours: this.extractOpeningHours(properties),
-          openNow: openStatus.openNow,
-          status: openStatus.status,
-          permanentlyClosed: openStatus.permanentlyClosed,
-        };
-      });
+          const lon = rawLon;
+          const lat = rawLat;
+          const openStatus = this.extractOpenStatus(properties);
+
+          return {
+            id: properties.place_id ?? `${properties.name ?? 'geoapify'}-${lon}-${lat}`,
+            name: this.extractLocalizedName(properties),
+            point: { lat, lon },
+            rate: properties.rating,
+            preview: properties.datasource?.raw?.image
+              ? { source: properties.datasource.raw.image }
+              : undefined,
+            description: this.extractLocalizedDescription(properties),
+            address: properties.formatted ? { formatted: properties.formatted } : undefined,
+            categories: Array.isArray(properties.categories) ? properties.categories : [],
+            priceLevel: properties.price_level ?? properties.datasource?.raw?.price_level,
+            openingHours: this.extractOpeningHours(properties),
+            openNow: openStatus.openNow,
+            status: openStatus.status,
+            permanentlyClosed: openStatus.permanentlyClosed,
+          };
+        })
+        .filter((item): item is NonNullable<typeof item> => item !== null);
     } catch (err) {
       const cause = (err as any)?.cause?.message ? ` (${(err as any).cause.message})` : '';
       this.logger.warn(`places(${category}) failed: ${(err as Error).message}${cause}`);
@@ -355,9 +469,27 @@ export class PlacesService {
         })
         .slice(0, perCategoryLimit);
 
+      const textsToTranslate: string[] = [];
+      for (const candidate of sorted) {
+        const name = this.asSafeText(candidate.name, '');
+        const latinSuffixMatch = name.match(/^(.*?)\s+\(([a-zA-Z0-9\s.'&-]+)\)$/);
+        textsToTranslate.push(latinSuffixMatch ? latinSuffixMatch[1].trim() : name);
+        if (candidate.description) {
+          textsToTranslate.push(candidate.description);
+        }
+      }
+      const translations = await this.translateTextsToRussian(textsToTranslate);
+
       const places: Place[] = [];
       for (const candidate of sorted) {
-        const saved = await this.upsertPlace(city, category, candidate as RawPlaceDetails);
+        const localizedCandidate: RawPlaceDetails = {
+          ...candidate,
+          name: this.localizeCandidateText(candidate.name, translations),
+          description: candidate.description
+            ? (translations.get(candidate.description.trim()) ?? candidate.description)
+            : null,
+        };
+        const saved = await this.upsertPlace(city, category, localizedCandidate);
         places.push(saved);
       }
 
