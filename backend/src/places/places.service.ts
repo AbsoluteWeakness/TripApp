@@ -6,6 +6,7 @@ import { CATEGORY_COST_HEURISTIC, CATEGORY_TO_KINDS, parseRate } from './kinds-m
 
 const BASE_URL = 'https://api.geoapify.com/v2';
 const REQUEST_GAP_MS = 250;
+const GEOAPIFY_MAX_LIMIT = 500;
 const KNOWN_NIGHTLIFE_NAMES = ['телега'];
 
 interface GeoPoint {
@@ -83,6 +84,37 @@ export class PlacesService {
     return fallback;
   }
 
+  private extractLocalizedName(properties: Record<string, any>): string {
+    const raw = properties.datasource?.raw ?? {};
+    const ruName = this.asSafeText(
+      properties.name_international?.ru ?? raw['name:ru'] ?? properties.name_ru,
+      '',
+    );
+    const baseName = this.asSafeText(properties.name, '');
+    const latinName = this.asSafeText(
+      properties.name_international?.en ?? raw['name:en'] ?? raw.int_name,
+      '',
+    );
+
+    if (ruName) return ruName;
+    if (!baseName) return latinName || 'Unnamed place';
+
+    const hasReadableLatinOrCyrillic = /[a-zA-Zа-яА-ЯёЁ]/.test(baseName);
+    if (!hasReadableLatinOrCyrillic && latinName && latinName !== baseName) {
+      return `${baseName} (${latinName})`;
+    }
+    return baseName;
+  }
+
+  private extractLocalizedDescription(properties: Record<string, any>): string | null {
+    const raw = properties.datasource?.raw ?? {};
+    const description = this.asSafeText(
+      raw['description:ru'] ?? raw.description ?? properties.formatted,
+      '',
+    );
+    return description || null;
+  }
+
   private extractOpeningHours(properties: Record<string, any>): Record<string, unknown> | null {
     const candidates = [
       properties.opening_hours,
@@ -146,7 +178,19 @@ export class PlacesService {
 
   async geocodeCity(city: string): Promise<GeoPoint | null> {
     this.assertApiKey();
-    const url = `https://api.geoapify.com/v1/geocode/search?text=${encodeURIComponent(city)}&limit=1&apiKey=${this.apiKey}`;
+    const trimmedCity = city.trim();
+    if (!/[a-zA-Zа-яА-ЯёЁ]{2,}/.test(trimmedCity)) {
+      return null;
+    }
+
+    const params = new URLSearchParams({
+      text: trimmedCity,
+      type: 'city',
+      lang: 'ru',
+      limit: '1',
+      apiKey: this.apiKey!,
+    });
+    const url = `https://api.geoapify.com/v1/geocode/search?${params.toString()}`;
     try {
       const res = await fetch(url, { signal: AbortSignal.timeout(12000) });
       if (!res.ok) {
@@ -160,6 +204,36 @@ export class PlacesService {
       const coordinates = Array.isArray(feature?.geometry?.coordinates) ? feature.geometry.coordinates : null;
 
       if (!coordinates || typeof coordinates[0] !== 'number' || typeof coordinates[1] !== 'number') {
+        return null;
+      }
+
+      const allowedResultTypes = new Set([
+        'city',
+        'town',
+        'village',
+        'municipality',
+        'county',
+        'state',
+        'suburb',
+        'hamlet',
+        'district',
+      ]);
+      const resultType = String(properties.result_type ?? '').toLowerCase();
+      if (resultType && !allowedResultTypes.has(resultType)) {
+        return null;
+      }
+
+      const importance = properties.rank?.importance;
+      if ((resultType === 'village' || resultType === 'hamlet') && typeof importance === 'number' && importance < 0.25) {
+        return null;
+      }
+
+      const confidence = properties.rank?.confidence;
+      const matchType = properties.rank?.match_type;
+      if (typeof confidence === 'number' && confidence < 0.5) {
+        return null;
+      }
+      if (matchType === 'inner_part' && typeof confidence === 'number' && confidence < 0.7) {
         return null;
       }
 
@@ -182,10 +256,12 @@ export class PlacesService {
   ): Promise<RawSearchResult[]> {
     this.assertApiKey();
     const kinds = CATEGORY_TO_KINDS[category];
+    const safeLimit = Math.max(1, Math.min(limit, GEOAPIFY_MAX_LIMIT));
     const params = new URLSearchParams({
       categories: kinds,
       filter: `circle:${point.lon},${point.lat},8000`,
-      limit: String(limit),
+      limit: String(safeLimit),
+      lang: 'ru',
       apiKey: this.apiKey!,
     });
     const url = `${BASE_URL}/places?${params.toString()}`;
@@ -214,13 +290,13 @@ export class PlacesService {
 
         return {
           id: properties.place_id ?? `${properties.name ?? 'geoapify'}-${lon}-${lat}`,
-          name: properties.name ?? 'Unnamed place',
+          name: this.extractLocalizedName(properties),
           point: { lat, lon },
           rate: properties.rating,
           preview: properties.datasource?.raw?.image
             ? { source: properties.datasource.raw.image }
             : undefined,
-          description: properties.datasource?.raw?.description ?? properties.formatted ?? null,
+          description: this.extractLocalizedDescription(properties),
           address: properties.formatted ? { formatted: properties.formatted } : undefined,
           categories: Array.isArray(properties.categories) ? properties.categories : [],
           priceLevel: properties.price_level ?? properties.datasource?.raw?.price_level,
@@ -253,7 +329,8 @@ export class PlacesService {
     const usedNamesAndCoordinates = new Set<string>();
 
     for (const category of categories) {
-      const candidates = await this.searchByCategory(point, category, perCategoryLimit * 3);
+      const candidateLimit = Math.min(Math.max(1, perCategoryLimit) * 3, GEOAPIFY_MAX_LIMIT);
+      const candidates = await this.searchByCategory(point, category, candidateLimit);
       await this.sleep(REQUEST_GAP_MS);
 
       const ranked = candidates
