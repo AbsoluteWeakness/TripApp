@@ -102,4 +102,14 @@ describe("API helpers", () => {
     });
     expect(normalizeTrip({}).city).toBe("Неизвестный город");
   });
+
+  it("formats date ranges across months and years", () => {
+    expect(normalizeTrip({ startDate: "2026-10-22", endDate: "2026-10-24" }).dateRange).toBe("22–24 октября");
+    expect(normalizeTrip({ startDate: "2026-10-22", endDate: "2026-12-24" }).dateRange).toBe("22 октября – 24 декабря");
+    const crossYear = normalizeTrip({ startDate: "2026-12-22", endDate: "2027-01-05" }).dateRange;
+    expect(crossYear).toContain("22 декабря");
+    expect(crossYear).toContain("2026");
+    expect(crossYear).toContain("5 января");
+    expect(crossYear).toContain("2027");
+  });
 });

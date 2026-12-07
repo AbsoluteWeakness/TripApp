@@ -135,7 +135,20 @@ export function normalizeTrip(trip) {
 function formatDateRange(startDate, endDate) {
   const start = new Date(`${startDate}T00:00:00`);
   const end = new Date(`${endDate}T00:00:00`);
-  return `${start.toLocaleDateString("ru-RU", { day: "numeric" })}–${end.toLocaleDateString("ru-RU", { day: "numeric", month: "long" })}`;
+  if (Number.isNaN(start.getTime()) || Number.isNaN(end.getTime())) return "";
+
+  const sameYear = start.getFullYear() === end.getFullYear();
+  const sameMonth = sameYear && start.getMonth() === end.getMonth();
+
+  if (sameMonth) {
+    return `${start.toLocaleDateString("ru-RU", { day: "numeric" })}–${end.toLocaleDateString("ru-RU", { day: "numeric", month: "long" })}`;
+  }
+
+  if (sameYear) {
+    return `${start.toLocaleDateString("ru-RU", { day: "numeric", month: "long" })} – ${end.toLocaleDateString("ru-RU", { day: "numeric", month: "long" })}`;
+  }
+
+  return `${start.toLocaleDateString("ru-RU", { day: "numeric", month: "long", year: "numeric" })} – ${end.toLocaleDateString("ru-RU", { day: "numeric", month: "long", year: "numeric" })}`;
 }
 
 function formatDayDate(value) {
