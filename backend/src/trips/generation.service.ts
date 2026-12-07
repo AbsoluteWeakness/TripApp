@@ -116,7 +116,7 @@ export class GenerationService {
     return `${rawName.trim().toLowerCase()}|${Number(place?.latitude ?? 0).toFixed(5)}|${Number(place?.longitude ?? 0).toFixed(5)}`;
   }
 
-  private orderByWalkingDistance<T extends { place: { latitude: number; longitude: number } }>(
+  private orderByWalkingDistance<T extends { category?: Category; place: { latitude: number; longitude: number } }>(
     items: T[],
     origin: { latitude: number; longitude: number },
   ): T[] {
@@ -126,25 +126,44 @@ export class GenerationService {
       (item) => this.distanceKm(origin, item.place) <= CENTRAL_START_RADIUS_KM,
     );
     const startCandidates = centralItems.length ? centralItems : items;
-    const first = startCandidates[Math.floor(Math.random() * startCandidates.length)];
+    const totalFood = items.filter((item) => item.category === 'FOOD').length;
+    const totalNonFood = items.length - totalFood;
+    const preferredStartPool = totalFood > totalNonFood
+      ? startCandidates.filter((item) => item.category === 'FOOD')
+      : startCandidates;
+    const effectiveStartPool = preferredStartPool.length > 0 ? preferredStartPool : startCandidates;
+
+    const first = effectiveStartPool[Math.floor(Math.random() * effectiveStartPool.length)];
     const remaining = items.filter((item) => item !== first);
     const ordered: T[] = [];
     ordered.push(first);
     let current = first.place;
 
     while (remaining.length > 0) {
-      let nearestIndex = 0;
+      const previousCategory = ordered[ordered.length - 1].category;
+      const remainingFood = remaining.filter((item) => item.category === 'FOOD').length;
+      const remainingNonFood = remaining.length - remainingFood;
+
+      let allowedCandidates = remaining;
+      if (previousCategory === 'FOOD' && remainingNonFood > 0) {
+        allowedCandidates = remaining.filter((item) => item.category !== 'FOOD');
+      } else if (previousCategory !== 'FOOD' && remainingFood > remainingNonFood && remainingFood > 0) {
+        allowedCandidates = remaining.filter((item) => item.category === 'FOOD');
+      }
+
+      let nearestCandidate = allowedCandidates[0];
       let nearestDistance = Number.POSITIVE_INFINITY;
 
-      remaining.forEach((item, index) => {
+      for (const item of allowedCandidates) {
         const distance = this.distanceKm(current, item.place);
         if (distance < nearestDistance) {
           nearestDistance = distance;
-          nearestIndex = index;
+          nearestCandidate = item;
         }
-      });
+      }
 
-      const [nearest] = remaining.splice(nearestIndex, 1);
+      const removeIndex = remaining.indexOf(nearestCandidate);
+      const [nearest] = remaining.splice(removeIndex, 1);
       ordered.push(nearest);
       current = nearest.place;
     }
@@ -246,9 +265,20 @@ export class GenerationService {
           }
         }
       } else {
+        const hasNonFoodGroups = selectedGroups.some((group) => group.category !== 'FOOD');
+        const totalNonFoodPlaces = selectedGroups
+          .filter((group) => group.category !== 'FOOD')
+          .reduce((sum, group) => sum + group.places.length, 0);
+        const maxFoodPlaces = hasNonFoodGroups
+          ? Math.max(1, Math.min(Math.floor(totalNeeded / 2), totalNonFoodPlaces))
+          : totalNeeded;
+
         for (let round = 0; pool.length < totalNeeded && round < categoryLimit; round++) {
           for (const group of selectedGroups) {
             if (pool.length >= totalNeeded) break;
+            if (group.category === 'FOOD' && (categoryCounts.get('FOOD') ?? 0) >= maxFoodPlaces) {
+              continue;
+            }
             const place = group.places[round];
             if (!place) continue;
             pool.push({ category: group.category, place });
@@ -260,8 +290,12 @@ export class GenerationService {
           for (const group of byCategory) {
             for (const place of group.places) {
               if (pool.length >= totalNeeded) break;
+              if (group.category === 'FOOD' && hasNonFoodGroups && (categoryCounts.get('FOOD') ?? 0) >= maxFoodPlaces) {
+                continue;
+              }
               if (!pool.some((item) => item.place.id === place.id)) {
                 pool.push({ category: group.category, place });
+                categoryCounts.set(group.category, (categoryCounts.get(group.category) ?? 0) + 1);
               }
             }
           }
