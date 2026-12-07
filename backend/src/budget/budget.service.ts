@@ -2,6 +2,13 @@ import { ForbiddenException, Injectable, NotFoundException } from '@nestjs/commo
 import { Category } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { CATEGORY_COST_HEURISTIC } from '../places/kinds-map';
+import {
+  buildDayScheduleTimings,
+  centroidOf,
+  distanceKm,
+  GeoCoord,
+  optimizeDayRoute,
+} from '../trips/route-optimize';
 
 const FREE_CATEGORIES: Category[] = ['NATURE', 'ARCHITECTURE', 'SHOPPING'];
 
@@ -62,6 +69,22 @@ export class BudgetService {
 
     if (estimatedSpend > budget) {
       const usedPlaceIds = new Set(activities.map((activity) => activity.placeId));
+      const dayPlaceIdsMap = new Map<string, Set<string>>();
+      const dayCentroidMap = new Map<string, GeoCoord | null>();
+
+      for (const day of trip.days) {
+        dayPlaceIdsMap.set(day.id, new Set(day.activities.map((a) => a.placeId)));
+        const validCoords = day.activities
+          .map((a) => a.place)
+          .filter((p) => Number.isFinite(p?.latitude) && Number.isFinite(p?.longitude));
+        dayCentroidMap.set(
+          day.id,
+          validCoords.length > 0
+            ? centroidOf(validCoords, validCoords[0])
+            : null,
+        );
+      }
+
       const categories = [
         ...new Set([
           ...activities.map((activity) => activity.place.category),
@@ -81,22 +104,57 @@ export class BudgetService {
         }))
         .sort((a, b) => a.effectiveCost - b.effectiveCost);
 
+      const changedDayIds = new Set<string>();
+      const dayOfActivity = new Map<string, typeof trip.days[number]>();
+      for (const day of trip.days) {
+        for (const activity of day.activities) {
+          dayOfActivity.set(activity.id, day);
+        }
+      }
+
       for (const activity of [...activities].sort((first, second) => Number(second.cost) - Number(first.cost))) {
         if (estimatedSpend <= budget) break;
         const currentCost = Number(activity.cost);
+        const day = dayOfActivity.get(activity.id);
+        const dayCentroid = day ? dayCentroidMap.get(day.id) ?? null : null;
+        const dayPlaceIds = day ? dayPlaceIdsMap.get(day.id) : undefined;
+
+        const sortByCostAndProximity = (list: typeof alternatives) => {
+          if (!dayCentroid) return list;
+          return [...list].sort((a, b) => {
+            if (a.effectiveCost !== b.effectiveCost) {
+              return a.effectiveCost - b.effectiveCost;
+            }
+            const distA = Number.isFinite(a.latitude) && Number.isFinite(a.longitude)
+              ? distanceKm(dayCentroid, a)
+              : Number.POSITIVE_INFINITY;
+            const distB = Number.isFinite(b.latitude) && Number.isFinite(b.longitude)
+              ? distanceKm(dayCentroid, b)
+              : Number.POSITIVE_INFINITY;
+            return distA - distB;
+          });
+        };
+
+        const orderedAlts = sortByCostAndProximity(alternatives);
         const alternative =
-          alternatives.find(
+          orderedAlts.find(
             (place) =>
               place.category === activity.place.category &&
               place.effectiveCost < currentCost &&
               !usedPlaceIds.has(place.id),
           ) ??
-          alternatives.find(
+          orderedAlts.find(
             (place) =>
               place.effectiveCost < currentCost &&
               !usedPlaceIds.has(place.id),
           ) ??
-          alternatives.find(
+          orderedAlts.find(
+            (place) =>
+              place.effectiveCost === 0 &&
+              place.effectiveCost < currentCost &&
+              !(dayPlaceIds?.has(place.id)),
+          ) ??
+          orderedAlts.find(
             (place) =>
               place.effectiveCost === 0 &&
               place.effectiveCost < currentCost,
@@ -108,8 +166,52 @@ export class BudgetService {
           data: { placeId: alternative.id, cost: alternative.effectiveCost },
         });
         usedPlaceIds.add(alternative.id);
+        if (dayPlaceIds) {
+          dayPlaceIds.delete(activity.placeId);
+          dayPlaceIds.add(alternative.id);
+        }
+        activity.placeId = alternative.id;
+        activity.place = alternative;
         estimatedSpend -= currentCost - alternative.effectiveCost;
         changed += 1;
+        if (day) changedDayIds.add(day.id);
+      }
+
+      for (const day of trip.days) {
+        if (!changedDayIds.has(day.id) || day.activities.length === 0) continue;
+        const allCoordsValid = day.activities.every(
+          (a) => Number.isFinite(a.place?.latitude) && Number.isFinite(a.place?.longitude),
+        );
+        if (!allCoordsValid) continue;
+
+        const origin: GeoCoord =
+          Number.isFinite(trip.latitude) && Number.isFinite(trip.longitude)
+            ? { latitude: Number(trip.latitude), longitude: Number(trip.longitude) }
+            : { latitude: day.activities[0].place.latitude, longitude: day.activities[0].place.longitude };
+
+        const items = day.activities.map((a) => ({
+          activity: a,
+          category: a.place.category,
+          place: a.place,
+        }));
+        const daytime = optimizeDayRoute(
+          items.filter((i) => i.category !== 'NIGHTLIFE'),
+          origin,
+        );
+        const lastDaytime = daytime.length > 0 ? daytime[daytime.length - 1].place : origin;
+        const nightlife = optimizeDayRoute(
+          items.filter((i) => i.category === 'NIGHTLIFE'),
+          lastDaytime,
+        );
+        const reordered = [...daytime, ...nightlife];
+        const timings = buildDayScheduleTimings(reordered, day.date);
+
+        for (let idx = 0; idx < reordered.length; idx++) {
+          await this.prisma.activity.update({
+            where: { id: reordered[idx].activity.id },
+            data: timings[idx],
+          });
+        }
       }
     }
 
