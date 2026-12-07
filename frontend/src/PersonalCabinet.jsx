@@ -36,17 +36,6 @@ const STATUS_META = {
 
 
 
-function TicketCode({ code }) {
-  return (
-    <span
-      className="fr-mono"
-      style={{ fontSize: 12, letterSpacing: "0.08em", color: COLORS.petrol, fontWeight: 500 }}
-    >
-      {code}
-    </span>
-  );
-}
-
 function ConfirmDeleteModal({ trip, onCancel, onConfirm }) {
   return (
     <div
@@ -152,7 +141,6 @@ function TripCard({ trip, onOpen, onEdit, onDelete, onRegenerate }) {
       >
         <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
           <Compass size={14} color={COLORS.petrol} strokeWidth={1.75} />
-          <TicketCode code={trip.code} />
         </div>
         <span
           className="fr-mono"
